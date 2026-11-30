@@ -1,544 +1,715 @@
-import numpy as np
-import pandas as pd
 import matplotlib.pyplot as plt
-from scipy.stats import ks_2samp, wasserstein_distance, entropy
-from scipy.spatial.distance import jensenshannon
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import cross_val_score
 from scipy.signal import savgol_filter
 
+from collections.abc import Callable, Iterable
+from contextlib import nullcontext
+import hashlib
+import math
+import os
 
-# General
+# Enforce single-threaded BLAS/OpenMP behavior before importing numeric libraries.
+for _env_var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_env_var, "1")
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial.distance import cdist, jensenshannon
+from scipy.stats import entropy
+from scipy.stats import wasserstein_distance as _scipy_wasserstein
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+try:
+    from threadpoolctl import threadpool_limits as _threadpool_limits
+except ImportError:  # pragma: no cover
+    def _threadpool_limits(limits: int = 1):
+        return nullcontext()
+
+
+DEFAULT_COLUMNS = ("ekin", "x", "y", "z", "ux", "uy", "uz")
+WEIGHT_COLUMN = "weight"
+
+
+# Helpers
 # -------
 
-MAX_MEMORY_BYTES = 4 * 1024**3  # ~4 GB heuristic ceiling
+def _single_thread_context():
+    return _threadpool_limits(limits=1)
 
-def _validate_scaling_factor(scaling_factor: float) -> float:
-    if scaling_factor <= 0:
+
+def _clamp_01(value: float) -> float:
+    return min(1.0, max(0.0, float(value)))
+
+
+def _squash_unbounded_01(value: float, normalize_01: bool) -> float:
+    non_neg = max(0.0, float(value))
+    if not normalize_01:
+        return non_neg
+    return _clamp_01(1.0 - math.exp(-non_neg))
+
+
+def _normalize_weights(weights: np.ndarray) -> np.ndarray:
+    w = np.asarray(weights, dtype=np.float64)
+    total = float(np.sum(w))
+    if total <= 0.0 or not math.isfinite(total):
+        return np.full(len(w), 1.0 / max(1, len(w)), dtype=np.float64)
+    return w / total
+
+
+def _cols(columns: Iterable[str]) -> list[str]:
+    ordered = sorted(columns) if isinstance(columns, set) else list(columns)
+    cols = list(dict.fromkeys(ordered))
+    if not cols:
+        raise ValueError("columns must not be empty.")
+    return cols
+
+
+def _scale(base: int, sf: float, power: float = 1.0) -> int:
+    if sf <= 0:
         raise ValueError("scaling_factor must be positive.")
-    return float(scaling_factor)
+    return max(1, int(round(base * (float(sf) ** power))))
 
 
-# A: Univariate (column-by-column)
-# ----------------------------------
+def _nd_bins_per_axis(base_bins: int, n_dims: int, sf: float) -> int:
+    scaled = _scale(base_bins, sf, power=1.0)
+    per_dim = int(round(scaled ** (1.0 / max(1, n_dims))))
+    return max(2, per_dim)
+
+
+def _col_rng(random_state: int, col: str) -> np.random.Generator:
+    digest = hashlib.blake2b(col.encode("utf-8"), digest_size=8).digest()
+    col_seed = int.from_bytes(digest, "little")
+    return np.random.default_rng([int(random_state), col_seed])
+
+
+def _sample_1d(
+    df_p: pd.DataFrame, df_q: pd.DataFrame, col: str, cap: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    p = df_p[col].to_numpy(dtype=np.float64)
+    q = df_q[col].to_numpy(dtype=np.float64)
+    wp = df_p[WEIGHT_COLUMN].to_numpy(dtype=np.float64)
+    wq = df_q[WEIGHT_COLUMN].to_numpy(dtype=np.float64)
+
+    n = min(len(p), len(q), cap)
+    if len(p) > n:
+        idx_p = rng.choice(len(p), size=n, replace=False, p=_normalize_weights(wp))
+        p, wp = p[idx_p], wp[idx_p]
+    if len(q) > n:
+        idx_q = rng.choice(len(q), size=n, replace=False, p=_normalize_weights(wq))
+        q, wq = q[idx_q], wq[idx_q]
+    return p, q, wp, wq
+
+
+def _sample_2d(
+    df_p: pd.DataFrame, df_q: pd.DataFrame, cols: list[str], cap: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    wp_all = df_p[WEIGHT_COLUMN].to_numpy(dtype=np.float64)
+    wq_all = df_q[WEIGHT_COLUMN].to_numpy(dtype=np.float64)
+    n = min(len(df_p), len(df_q), cap)
+
+    idx_p = (
+        rng.choice(len(df_p), size=n, replace=False, p=_normalize_weights(wp_all))
+        if len(df_p) > n
+        else np.arange(n)
+    )
+    idx_q = (
+        rng.choice(len(df_q), size=n, replace=False, p=_normalize_weights(wq_all))
+        if len(df_q) > n
+        else np.arange(n)
+    )
+    return (
+        df_p.iloc[idx_p][cols].to_numpy(dtype=np.float64),
+        df_q.iloc[idx_q][cols].to_numpy(dtype=np.float64),
+        wp_all[idx_p],
+        wq_all[idx_q],
+    )
+
+
+def _bounds_1d(p: np.ndarray, q: np.ndarray) -> tuple[float, float]:
+    lo = min(float(np.min(p)), float(np.min(q)))
+    hi = max(float(np.max(p)), float(np.max(q)))
+    return lo, hi
+
+
+def _weighted_standardize(
+    X: np.ndarray, Y: np.ndarray, wx: np.ndarray, wy: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    combined = np.vstack([X, Y])
+    w_norm = _normalize_weights(np.concatenate([wx, wy]))
+    mean = np.sum(combined * w_norm[:, None], axis=0)
+    var = np.sum(w_norm[:, None] * ((combined - mean) ** 2), axis=0)
+    raw_std = np.sqrt(np.maximum(0.0, var))
+    std = np.where(raw_std > 0.0, raw_std, 1.0)
+    return (X - mean) / std, (Y - mean) / std
+
+
+def _dist_sq(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    aa = np.sum(A**2, axis=1, keepdims=True)
+    bb = np.sum(B**2, axis=1, keepdims=True)
+    return np.clip(aa + bb.T - 2.0 * (A @ B.T), 0.0, None)
+
+
+def _weighted_off_diag_mean(mat: np.ndarray, w: np.ndarray) -> float:
+    n = mat.shape[0]
+    if n <= 1:
+        return 0.0
+    w_norm = _normalize_weights(w)
+    pair_w = np.outer(w_norm, w_norm)
+    np.fill_diagonal(pair_w, 0.0)
+    total_w = float(np.sum(pair_w))
+    if total_w <= 0.0:
+        return 0.0
+    return float(np.sum(pair_w * mat) / total_w)
+
+
+def _weighted_pair_mean(mat: np.ndarray, wx: np.ndarray, wy: np.ndarray) -> float:
+    wx_norm = _normalize_weights(wx)
+    wy_norm = _normalize_weights(wy)
+    return float(np.sum(np.outer(wx_norm, wy_norm) * mat))
+
+
+def _weighted_ks_stat(p: np.ndarray, wp: np.ndarray, q: np.ndarray, wq: np.ndarray) -> float:
+    """Two-sample weighted Kolmogorov-Smirnov statistic sup_x |F_P(x) - F_Q(x)|."""
+    wp_norm = _normalize_weights(wp)
+    wq_norm = _normalize_weights(wq)
+
+    order_p = np.argsort(p, kind="mergesort")
+    p_sorted = p[order_p]
+    wp_sorted = wp_norm[order_p]
+
+    order_q = np.argsort(q, kind="mergesort")
+    q_sorted = q[order_q]
+    wq_sorted = wq_norm[order_q]
+
+    grid = np.sort(np.concatenate([p_sorted, q_sorted]))
+    cdf_p = np.cumsum(wp_sorted)[np.searchsorted(p_sorted, grid, side="right") - 1]
+    cdf_p = np.where(np.searchsorted(p_sorted, grid, side="right") == 0, 0.0, cdf_p)
+
+    cdf_q = np.cumsum(wq_sorted)[np.searchsorted(q_sorted, grid, side="right") - 1]
+    cdf_q = np.where(np.searchsorted(q_sorted, grid, side="right") == 0, 0.0, cdf_q)
+
+    return float(np.max(np.abs(cdf_p - cdf_q)))
+
+
+def _hist_probs(
+    p: np.ndarray,
+    q: np.ndarray,
+    wp: np.ndarray,
+    wq: np.ndarray,
+    edges: np.ndarray,
+    eps: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    p_prob = np.histogram(p, bins=edges, weights=wp)[0].astype(np.float64) + eps
+    q_prob = np.histogram(q, bins=edges, weights=wq)[0].astype(np.float64) + eps
+    return p_prob / np.sum(p_prob), q_prob / np.sum(q_prob)
+
+
+def _weighted_quantiles(values: np.ndarray, weights: np.ndarray, quantiles: np.ndarray) -> np.ndarray:
+    order = np.argsort(values, kind="mergesort")
+    v_sorted = values[order]
+    w_norm = _normalize_weights(weights[order])
+    cdf = np.cumsum(w_norm)
+    # Midpoint positions for smoother quantile interpolation
+    midpoints = cdf - 0.5 * w_norm
+    q_frac = np.clip(quantiles / 100.0, 0.0, 1.0)
+    return np.interp(q_frac, midpoints, v_sorted)
+
+
+def _psi_edges(
+    p: np.ndarray, wp: np.ndarray, lo: float, hi: float, n_bins: int
+) -> np.ndarray:
+    quantiles = np.linspace(0.0, 100.0, n_bins + 1)
+    pad = max(1e-12, 1e-6 * (hi - lo))
+    edges = np.unique(_weighted_quantiles(p, wp, quantiles))
+    if len(edges) < 2:
+        c = float(edges[0])
+        inner = [val for val in (c - pad, c + pad) if lo < val < hi]
+        return np.array([lo - pad, *inner, hi + pad], dtype=np.float64)
+    edges[0] = lo - pad
+    edges[-1] = hi + pad
+    return edges
+
+
+def _grid_probs_nd(
+    X: np.ndarray,
+    Y: np.ndarray,
+    wx: np.ndarray,
+    wy: np.ndarray,
+    bins_per_axis: int,
+    eps: float,
+    use_quantiles_for_x: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    n_dims = X.shape[1]
+    axis_indices_x: list[np.ndarray] = []
+    axis_indices_y: list[np.ndarray] = []
+    shape: list[int] = []
+
+    for d in range(n_dims):
+        xd = X[:, d]
+        yd = Y[:, d]
+        lo, hi = _bounds_1d(xd, yd)
+        if lo == hi:
+            axis_indices_x.append(np.zeros(len(xd), dtype=np.intp))
+            axis_indices_y.append(np.zeros(len(yd), dtype=np.intp))
+            shape.append(1)
+            continue
+
+        if use_quantiles_for_x:
+            edges = _psi_edges(xd, wx, lo, hi, bins_per_axis)
+        else:
+            edges = np.linspace(lo, hi, bins_per_axis + 1)
+
+        n_cell_bins = len(edges) - 1
+        ix = np.clip(np.digitize(xd, edges, right=False) - 1, 0, n_cell_bins - 1)
+        iy = np.clip(np.digitize(yd, edges, right=False) - 1, 0, n_cell_bins - 1)
+        axis_indices_x.append(ix)
+        axis_indices_y.append(iy)
+        shape.append(n_cell_bins)
+
+    flat_x = np.ravel_multi_index(axis_indices_x, dims=tuple(shape), mode="clip")
+    flat_y = np.ravel_multi_index(axis_indices_y, dims=tuple(shape), mode="clip")
+    active_bins = np.unique(np.concatenate([flat_x, flat_y]))
+    min_len = int(np.max(active_bins)) + 1
+
+    p_mass = np.bincount(flat_x, weights=wx, minlength=min_len)[active_bins].astype(np.float64)
+    q_mass = np.bincount(flat_y, weights=wy, minlength=min_len)[active_bins].astype(np.float64)
+
+    p_prob = p_mass + eps
+    q_prob = q_mass + eps
+    return p_prob / np.sum(p_prob), q_prob / np.sum(q_prob)
+
+
+def _run_univariate(
+    df_p: pd.DataFrame,
+    df_q: pd.DataFrame,
+    columns: Iterable[str],
+    metric_fn: Callable[[pd.DataFrame, pd.DataFrame, str], float],
+) -> dict[str, float]:
+    cols = _cols(columns)
+    with _single_thread_context():
+        return {col: metric_fn(df_p, df_q, col) for col in cols}
+
+
+# A: Univariate
+# -------------
 
 def kolmogorov_smirnov_test(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
-    max_samples: int = 30_000,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     random_state: int = 42,
     scaling_factor: float = 1.0,
-) -> dict:
-    """Calculate the two-sample Kolmogorov-Smirnov (KS) test column-wise
+    normalize_01: bool = False,
+) -> dict[str, float]:
+    """Weighted column-wise two-sample KS statistic; sample cap scales linearly."""
+    cap = _scale(30_000, scaling_factor)
 
-    between two dataframes.
+    def _metric(a: pd.DataFrame, b: pd.DataFrame, col: str) -> float:
+        p, q, wp, wq = _sample_1d(a, b, col, cap, _col_rng(random_state, col))
+        val = _weighted_ks_stat(p, wp, q, wq)
+        return _clamp_01(val) if normalize_01 else val
 
-    Returns a dictionary mapping each column to its KS statistic (0.0 to 1.0),
-    which represents the maximum vertical distance between the empirical CDFs.
-    """
-    sf = _validate_scaling_factor(scaling_factor)
-    # Cap at 5M samples (~40 MB per float64 array) to stay well under 4 GB
-    effective_max_samples = min(int(round(max_samples * sf)), 5_000_000)
-    effective_max_samples = max(effective_max_samples, 1)
-
-    results = {}
-    rng = np.random.default_rng(random_state)
-
-    for col in columns:
-        if col not in df_p.columns or col not in df_q.columns:
-            continue
-
-        p_vals = df_p[col].dropna().to_numpy()
-        q_vals = df_q[col].dropna().to_numpy()
-
-        if len(p_vals) == 0 or len(q_vals) == 0:
-            continue
-
-        if len(p_vals) > effective_max_samples:
-            p_vals = rng.choice(p_vals, effective_max_samples, replace=False)
-        if len(q_vals) > effective_max_samples:
-            q_vals = rng.choice(q_vals, effective_max_samples, replace=False)
-
-        # ks_2samp returns a result object containing .statistic and .pvalue
-        ks_result = ks_2samp(p_vals, q_vals)
-
-        # Store the KS statistic (acting as a normalized distance metric)
-        results[col] = float(ks_result.statistic)
-
-    return results
+    return _run_univariate(df_p, df_q, columns, _metric)
 
 
-def wasserstein(
+def wasserstein_distance(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
-    max_samples: int = 15_000,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     random_state: int = 42,
     scaling_factor: float = 1.0,
-) -> dict:
-    """
-    Calculate the Wasserstein distance column-wise for the input dataframes.
-    Returns a number between 0 (closest distance) and +inf per column, which scales with and has the unit of the input values.
-    """
-    sf = _validate_scaling_factor(scaling_factor)
-    effective_max_samples = min(int(round(max_samples * sf)), 5_000_000)
-    effective_max_samples = max(effective_max_samples, 1)
+    normalize_01: bool = False,
+) -> dict[str, float]:
+    """Weighted column-wise 1st Wasserstein distance; sample cap scales linearly."""
+    cap = _scale(15_000, scaling_factor)
 
-    results = {}
-    rng = np.random.default_rng(random_state)
+    def _metric(a: pd.DataFrame, b: pd.DataFrame, col: str) -> float:
+        p, q, wp, wq = _sample_1d(a, b, col, cap, _col_rng(random_state, col))
+        val = float(_scipy_wasserstein(p, q, u_weights=wp, v_weights=wq))
+        return _squash_unbounded_01(val, normalize_01)
 
-    for col in columns:
-        if col not in df_p.columns or col not in df_q.columns:
-            continue
-
-        p_vals = df_p[col].dropna().to_numpy()
-        q_vals = df_q[col].dropna().to_numpy()
-
-        if len(p_vals) == 0 or len(q_vals) == 0:
-            continue
-
-        if len(p_vals) > effective_max_samples:
-            p_vals = rng.choice(p_vals, effective_max_samples, replace=False)
-        if len(q_vals) > effective_max_samples:
-            q_vals = rng.choice(q_vals, effective_max_samples, replace=False)
-
-        # Works directly on raw data (no binning needed)
-        results[col] = float(wasserstein_distance(p_vals, q_vals))
-    return results
+    return _run_univariate(df_p, df_q, columns, _metric)
 
 
 def population_stability_index(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
-    num_bins: int = 50,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
+    bins: int = 50,
     eps: float = 1e-10,
     scaling_factor: float = 1.0,
-) -> dict:
-    """Calculate the Population Stability Index (PSI) column-wise
+    normalize_01: bool = False,
+) -> dict[str, float]:
+    """Weighted column-wise PSI (df_p baseline vs. df_q target); bin count scales linearly."""
+    n_bins = _scale(bins, scaling_factor)
 
-    between two dataframes (baseline df_p vs. target df_q).
+    def _metric(a: pd.DataFrame, b: pd.DataFrame, col: str) -> float:
+        p = a[col].to_numpy(dtype=np.float64)
+        q = b[col].to_numpy(dtype=np.float64)
+        wp = a[WEIGHT_COLUMN].to_numpy(dtype=np.float64)
+        wq = b[WEIGHT_COLUMN].to_numpy(dtype=np.float64)
+        lo, hi = _bounds_1d(p, q)
+        if lo == hi:
+            return 0.0
+        edges = _psi_edges(p, wp, lo, hi, n_bins)
+        p_prob, q_prob = _hist_probs(p, q, wp, wq, edges, eps)
+        val = float(np.sum((q_prob - p_prob) * np.log(q_prob / p_prob)))
+        return _squash_unbounded_01(val, normalize_01)
 
-    Returns a dictionary mapping each column to its PSI value.
-    Standard rule-of-thumb thresholds:
-- PSI < 0.10: No significant distribution change
-- 0.10 <= PSI < 0.25: Moderate shift
-- PSI >= 0.25: Significant shift / instability
-    """
-    sf = _validate_scaling_factor(scaling_factor)
-    effective_bins = min(int(round(num_bins * sf)), 10_000)
-    effective_bins = max(effective_bins, 1)
-
-    results = {}
-    for col in columns:
-        if col not in df_p.columns or col not in df_q.columns:
-            continue
-
-        p_vals = df_p[col].dropna().to_numpy()
-        q_vals = df_q[col].dropna().to_numpy()
-
-        if len(p_vals) == 0 or len(q_vals) == 0:
-            continue
-
-        # Define bin edges based on the baseline dataframe (df_p) using quantiles
-        quantiles = np.linspace(0, 100, effective_bins + 1)
-        bin_edges = np.percentile(p_vals, quantiles)
-
-        # Handle edge cases where duplicate bin edges occur (e.g., sparse features)
-        bin_edges = np.unique(bin_edges)
-        if len(bin_edges) < 2:
-            results[col] = 0.0
-            continue
-
-        # Widen boundaries slightly to capture any out-of-bounds values in df_q
-        bin_edges[0] = min(bin_edges[0], np.min(q_vals)) - 1e-5
-        bin_edges[-1] = max(bin_edges[-1], np.max(q_vals)) + 1e-5
-
-        # Compute binned counts
-        p_counts, _ = np.histogram(p_vals, bins=bin_edges)
-        q_counts, _ = np.histogram(q_vals, bins=bin_edges)
-
-        # Convert to proportions (probabilities)
-        p_props = p_counts / len(p_vals)
-        q_props = q_counts / len(q_vals)
-
-        # Apply smoothing epsilon to avoid division by zero or log(0)
-        p_props = np.where(p_props == 0, eps, p_props)
-        q_props = np.where(q_props == 0, eps, q_props)
-
-        # Re-normalize proportions after smoothing
-        p_props /= np.sum(p_props)
-        q_props /= np.sum(q_props)
-
-        # Calculate PSI: sum((Actual - Expected) * ln(Actual / Expected))
-        # Expected = p_props, Actual = q_props
-        psi_value = np.sum((q_props - p_props) * np.log(q_props / p_props))
-        results[col] = float(psi_value)
-
-    return results
+    return _run_univariate(df_p, df_q, columns, _metric)
 
 
-def _kl_div_or_js_dist(
+def _div_or_dist(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
-    bins: int = 50,
-    epsilon: float = 1e-10,
-    metric: str = "",
-    scaling_factor: float = 1.0,
-) -> dict:
-    """Calculates column-wise divergence or distance between two pandas DataFrames P and Q.
-    Using default natural logarithm (base = e).
+    columns: Iterable[str],
+    bins: int,
+    eps: float,
+    metric: str,
+    scaling_factor: float,
+    normalize_01: bool,
+) -> dict[str, float]:
+    if metric not in ("kl", "js"):
+        raise ValueError("Unsupported metric. Choose 'kl' or 'js'.")
+    n_bins = _scale(bins, scaling_factor)
+    fn = entropy if metric == "kl" else jensenshannon
 
-    Parameters
-    -----
-- df_p: Reference DataFrame (P)
-- df_q: Comparison DataFrame (Q)
-- columns: which columns to evaluate
-- bins: Number of bins for continuous numerical columns
-- epsilon: Smoothing factor to prevent zero-probability errors
-- metric: "kl" for asymmetric Kullback-Leibler Divergence (P || Q), "js" for symmetric Jensen-Shannon Distance
-- scaling_factor: Multiplier for computational effort
-
-    Returns
-    -----
-- dict of divergence/distance values for demanded columns.
-    """
-    sf = _validate_scaling_factor(scaling_factor)
-    effective_bins = min(int(round(bins * sf)), 10_000)
-    effective_bins = max(effective_bins, 1)
-
-    results = {}
-
-    for col in columns:
-        if col not in df_p.columns or col not in df_q.columns:
-            continue
-
-        p_data = df_p[col].dropna()
-        q_data = df_q[col].dropna()
-
-        if len(p_data) == 0 or len(q_data) == 0:
-            continue
-
-        min_val = min(p_data.min(), q_data.min())
-        max_val = max(p_data.max(), q_data.max())
-
-        # If all values are identical, distance/divergence is 0
-        if min_val == max_val:
-            results[col] = 0.0
-            continue
-
-        bin_edges = np.linspace(min_val, max_val, effective_bins + 1)
-        p_counts, _ = np.histogram(p_data, bins=bin_edges)
-        q_counts, _ = np.histogram(q_data, bins=bin_edges)
-
-        # Convert counts to probability distributions and apply smoothing
-        p_prob = p_counts.astype(float) + epsilon
-        q_prob = q_counts.astype(float) + epsilon
-
-        p_prob /= p_prob.sum()
-        q_prob /= q_prob.sum()
-
-        # Calculate based on selected metric
+    def _metric(a: pd.DataFrame, b: pd.DataFrame, col: str) -> float:
+        p = a[col].to_numpy(dtype=np.float64)
+        q = b[col].to_numpy(dtype=np.float64)
+        wp = a[WEIGHT_COLUMN].to_numpy(dtype=np.float64)
+        wq = b[WEIGHT_COLUMN].to_numpy(dtype=np.float64)
+        lo, hi = _bounds_1d(p, q)
+        if lo == hi:
+            return 0.0
+        p_prob, q_prob = _hist_probs(p, q, wp, wq, np.linspace(lo, hi, n_bins + 1), eps)
+        val = float(fn(p_prob, q_prob))
         if metric == "kl":
-            # Compute KL Divergence: D_KL(P || Q) (Asymmetric, unbounded)
-            results[col] = float(entropy(p_prob, q_prob))
-        elif metric == "js":
-            # Compute Jensen-Shannon Distance (Symmetric, bounded between 0 and 1)
-            results[col] = float(jensenshannon(p_prob, q_prob))
-        else:
-            raise ValueError("Unsupported metric. Choose 'kl' or 'js'.")
+            return _squash_unbounded_01(val, normalize_01)
+        return _clamp_01(val) if normalize_01 else val
 
-    return results
+    return _run_univariate(df_p, df_q, columns, _metric)
 
 
 def kl_divergence(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     bins: int = 50,
-    epsilon: float = 1e-10,
+    eps: float = 1e-10,
     scaling_factor: float = 1.0,
-) -> dict:
-    """Calculates the asymmetric Kullback-Leibler Divergence (P || Q) column-wise between two pandas DataFrames P and Q.
-    Returns a Value between 0 (least divergence) and +inf, per column.
-    
-    Parameters
-    -----
-- df_p: Reference DataFrame (P)
-- df_q: Comparison DataFrame (Q)
-- columns: which columns to evaluate
-- bins: Number of bins for continuous numerical columns
-- epsilon: Smoothing factor to prevent zero-probability errors
-- scaling_factor: Multiplier for computational effort
-
-    Returns
-    -----
-- dict of divergence values for demanded columns.
-    """
-    return _kl_div_or_js_dist(
-        df_p=df_p,
-        df_q=df_q,
-        columns=columns,
-        bins=bins,
-        epsilon=epsilon,
-        metric="kl",
-        scaling_factor=scaling_factor,
-    )
+    normalize_01: bool = False,
+) -> dict[str, float]:
+    """Weighted column-wise KL divergence D_KL(P || Q); bin count scales linearly."""
+    return _div_or_dist(df_p, df_q, columns, bins, eps, "kl", scaling_factor, normalize_01)
 
 
 def js_distance(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     bins: int = 50,
-    epsilon: float = 1e-10,
+    eps: float = 1e-10,
     scaling_factor: float = 1.0,
-) -> dict:
-    """Calculates the symmetric Jensen-Shannon Distance column-wise between two pandas DataFrames P and Q.
-    Returns a value between 0 (closest distance) and 0.832 = sqrt(ln 2), per column. 
+    normalize_01: bool = False,
+) -> dict[str, float]:
+    """Weighted column-wise Jensen-Shannon distance; bin count scales linearly."""
+    return _div_or_dist(df_p, df_q, columns, bins, eps, "js", scaling_factor, normalize_01)
 
-    Parameters
-    -----
-- df_p: Reference DataFrame (P)
-- df_q: Comparison DataFrame (Q)
-- columns: which columns to evaluate
-- bins: Number of bins for continuous numerical columns
-- epsilon: Smoothing factor to prevent zero-probability errors
-- scaling_factor: Multiplier for computational effort
 
-    Returns
-    -----
-- dict of distance values for demanded columns.
-    """
-    return _kl_div_or_js_dist(
-        df_p=df_p,
-        df_q=df_q,
-        columns=columns,
-        bins=bins,
-        epsilon=epsilon,
-        metric="js",
-        scaling_factor=scaling_factor,
+# B: Multivariate
+# ---------------
+
+def wasserstein_distance_multivariate(
+    df_p: pd.DataFrame,
+    df_q: pd.DataFrame,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
+    random_state: int = 42,
+    scaling_factor: float = 1.0,
+    normalize_01: bool = False,
+) -> float:
+    """Weighted multivariate 1-Wasserstein distance via optimal assignment on standardized samples."""
+    cols = _cols(columns)
+    cap = _scale(2_000, scaling_factor, power=0.5)
+    with _single_thread_context():
+        X, Y, wp, wq = _sample_2d(df_p, df_q, cols, cap, np.random.default_rng(random_state))
+        X, Y = _weighted_standardize(X, Y, wp, wq)
+        wp_norm = _normalize_weights(wp)
+        wq_norm = _normalize_weights(wq)
+        dist = cdist(X, Y, metric="euclidean")
+        weighted_cost = dist * np.outer(wp_norm, wq_norm)
+        row_ind, col_ind = linear_sum_assignment(weighted_cost)
+        val = float(np.sum(weighted_cost[row_ind, col_ind]) * len(wp_norm))
+    return _squash_unbounded_01(val, normalize_01)
+
+
+def psi_multivariate(
+    df_p: pd.DataFrame,
+    df_q: pd.DataFrame,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
+    bins: int = 50,
+    eps: float = 1e-10,
+    random_state: int = 42,
+    scaling_factor: float = 1.0,
+    normalize_01: bool = False,
+) -> float:
+    """Weighted multivariate PSI over standardized joint grid bins."""
+    cols = _cols(columns)
+    cap = _scale(10_000, scaling_factor, power=0.5)
+    bins_per_axis = _nd_bins_per_axis(bins, len(cols), scaling_factor)
+    with _single_thread_context():
+        X, Y, wp, wq = _sample_2d(df_p, df_q, cols, cap, np.random.default_rng(random_state))
+        X, Y = _weighted_standardize(X, Y, wp, wq)
+        p_prob, q_prob = _grid_probs_nd(
+            X, Y, wp, wq, bins_per_axis, eps, use_quantiles_for_x=True
+        )
+        val = float(np.sum((q_prob - p_prob) * np.log(q_prob / p_prob)))
+    return _squash_unbounded_01(val, normalize_01)
+
+
+def _div_or_dist_multivariate(
+    df_p: pd.DataFrame,
+    df_q: pd.DataFrame,
+    columns: Iterable[str],
+    bins: int,
+    eps: float,
+    metric: str,
+    random_state: int,
+    scaling_factor: float,
+    normalize_01: bool,
+) -> float:
+    if metric not in ("kl", "js"):
+        raise ValueError("Unsupported metric. Choose 'kl' or 'js'.")
+    cols = _cols(columns)
+    cap = _scale(10_000, scaling_factor, power=0.5)
+    bins_per_axis = _nd_bins_per_axis(bins, len(cols), scaling_factor)
+    fn = entropy if metric == "kl" else jensenshannon
+    with _single_thread_context():
+        X, Y, wp, wq = _sample_2d(df_p, df_q, cols, cap, np.random.default_rng(random_state))
+        X, Y = _weighted_standardize(X, Y, wp, wq)
+        p_prob, q_prob = _grid_probs_nd(
+            X, Y, wp, wq, bins_per_axis, eps, use_quantiles_for_x=False
+        )
+        val = float(fn(p_prob, q_prob))
+    if metric == "kl":
+        return _squash_unbounded_01(val, normalize_01)
+    return _clamp_01(val) if normalize_01 else val
+
+
+def kl_divergence_multivariate(
+    df_p: pd.DataFrame,
+    df_q: pd.DataFrame,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
+    bins: int = 50,
+    eps: float = 1e-10,
+    random_state: int = 42,
+    scaling_factor: float = 1.0,
+    normalize_01: bool = False,
+) -> float:
+    """Weighted multivariate KL divergence D_KL(P || Q) over standardized joint grid bins."""
+    return _div_or_dist_multivariate(
+        df_p, df_q, columns, bins, eps, "kl", random_state, scaling_factor, normalize_01
     )
 
 
-# B: Multivariate (columns combined)
-# ----------------------------------
+def js_distance_multivariate(
+    df_p: pd.DataFrame,
+    df_q: pd.DataFrame,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
+    bins: int = 50,
+    eps: float = 1e-10,
+    random_state: int = 42,
+    scaling_factor: float = 1.0,
+    normalize_01: bool = False,
+) -> float:
+    """Weighted multivariate Jensen-Shannon distance over standardized joint grid bins."""
+    return _div_or_dist_multivariate(
+        df_p, df_q, columns, bins, eps, "js", random_state, scaling_factor, normalize_01
+    )
+
 
 def energy_distance(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
-    max_samples: int = 5_000,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     random_state: int = 42,
     scaling_factor: float = 1.0,
+    normalize_01: bool = False,
 ) -> float:
-    """Calculate the multivariate Energy Distance between two dataframes.
-    
-    Using Euclidean distance matrices, it measures the statistical distance 
-    between two multi-dimensional probability distributions.
-    
-    If datasets exceed max_samples, they are randomly subsampled to keep 
-    O(N^2) pairwise distance calculations efficient.
-    
-    Returns an energy distance value >= 0.0 (0 means identical distributions).
-    """
-    sf = _validate_scaling_factor(scaling_factor)
-    valid_cols = [c for c in columns if c in df_p.columns and c in df_q.columns]
-    if not valid_cols:
-        raise ValueError("No matching columns found in both DataFrames.")
-
-    # Runtime is ~O(N^2), so scale N by sqrt(scaling_factor).
-    # Peak pairwise matrix memory is ~3 * N^2 * 8 bytes (dist_XY, dist_XX, dist_YY).
-    max_n_by_mem = int(np.sqrt(MAX_MEMORY_BYTES / (3 * 8)))
-    effective_max_samples = min(
-        int(round(max_samples * np.sqrt(sf))),
-        max_n_by_mem,
-    )
-    effective_max_samples = max(effective_max_samples, 1)
-
-    rng = np.random.default_rng(random_state)
-
-    # CRASH FIX: Extract numpy arrays directly via random row indices (avoids pandas memory overhead)
-    p_indices = rng.choice(len(df_p), size=min(len(df_p), effective_max_samples), replace=False)
-    q_indices = rng.choice(len(df_q), size=min(len(df_q), effective_max_samples), replace=False)
-
-    X = df_p.iloc[p_indices][valid_cols].to_numpy(dtype=np.float64)
-    Y = df_q.iloc[q_indices][valid_cols].to_numpy(dtype=np.float64)
-
-    n = len(X)
-    m = len(Y)
-    if n == 0 or m == 0:
-        raise ValueError("One or both DataFrames are empty for selected columns.")
-
-    XX_sq = np.sum(X**2, axis=1, keepdims=True)
-    YY_sq = np.sum(Y**2, axis=1, keepdims=True)
-
-    dist_XY = np.sqrt(np.clip(XX_sq + YY_sq.T - 2 * np.dot(X, Y.T), 0, None))
-    dist_XX = np.sqrt(np.clip(XX_sq + XX_sq.T - 2 * np.dot(X, X.T), 0, None))
-    dist_YY = np.sqrt(np.clip(YY_sq + YY_sq.T - 2 * np.dot(Y, Y.T), 0, None))
-
-    term_xy = np.sum(dist_XY) / (n * m)
-    term_xx = np.sum(dist_XX) / (n * n)
-    term_yy = np.sum(dist_YY) / (m * m)
-
-    energy_dist_sq = 2.0 * term_xy - term_xx - term_yy
-
-    return float(np.sqrt(np.maximum(0.0, energy_dist_sq)))
+    """Weighted scale-invariant multivariate energy distance; sample cap scales with sqrt(sf)."""
+    cols = _cols(columns)
+    cap = _scale(2_000, scaling_factor, power=0.5)
+    with _single_thread_context():
+        X, Y, wp, wq = _sample_2d(df_p, df_q, cols, cap, np.random.default_rng(random_state))
+        X, Y = _weighted_standardize(X, Y, wp, wq)
+        d_xy = np.sqrt(_dist_sq(X, Y))
+        d_xx = np.sqrt(_dist_sq(X, X))
+        d_yy = np.sqrt(_dist_sq(Y, Y))
+        val = (
+            2.0 * _weighted_pair_mean(d_xy, wp, wq)
+            - _weighted_off_diag_mean(d_xx, wp)
+            - _weighted_off_diag_mean(d_yy, wq)
+        )
+    return _squash_unbounded_01(val, normalize_01)
 
 
-def maximum_mean_discrepancy(
+def mmd_squared(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
-    max_samples: int = 2_000,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     random_state: int = 42,
     scaling_factor: float = 1.0,
+    normalize_01: bool = False,
 ) -> float:
-    """Calculate the multivariate Maximum Mean Discrepancy (MMD)
-
-    between two dataframes using an RBF kernel and the median heuristic.
-
-    If datasets exceed max_samples, they are randomly subsampled to keep
-    O(N^2) pairwise distance matrix computations efficient.
-
-    Returns a squared MMD value >= 0.0 (0 means identical distributions).
-    """
-    sf = _validate_scaling_factor(scaling_factor)
-    valid_cols = [c for c in columns if c in df_p.columns and c in df_q.columns]
-    if not valid_cols:
-        raise ValueError("No matching columns found in both DataFrames.")
-
-    # Runtime is ~O(N^2), so scale N by sqrt(scaling_factor).
-    # XY_pool has up to 2N rows -> dist_sq_pool is (2N) x (2N) * 8 bytes (~32 * N^2 bytes).
-    max_n_by_mem = int(np.sqrt(MAX_MEMORY_BYTES / (32 * 8)))
-    effective_max_samples = min(
-        int(round(max_samples * np.sqrt(sf))),
-        max_n_by_mem,
-    )
-    effective_max_samples = max(effective_max_samples, 1)
-
-    rng = np.random.default_rng(random_state)
-
-    p_indices = rng.choice(len(df_p), size=min(len(df_p), effective_max_samples), replace=False)
-    q_indices = rng.choice(len(df_q), size=min(len(df_q), effective_max_samples), replace=False)
-
-    X = df_p.iloc[p_indices][valid_cols].to_numpy(dtype=np.float64)
-    Y = df_q.iloc[q_indices][valid_cols].to_numpy(dtype=np.float64)
-
-    n, m = len(X), len(Y)
-    if n == 0 or m == 0:
-        raise ValueError("One or both DataFrames are empty for the selected columns.")
-
-    XY_pool = np.vstack([X, Y])
-    XX_pool = np.sum(XY_pool**2, axis=1, keepdims=True)
-    dist_sq_pool = XX_pool + XX_pool.T - 2 * np.dot(XY_pool, XY_pool.T)
-    dist_sq_pool = np.clip(dist_sq_pool, 0, None)
-
-    median_dist = np.median(dist_sq_pool[dist_sq_pool > 0])
-    gamma = 1.0 / (2 * median_dist) if median_dist > 0 else 1.0
-
-    def compute_rbf_kernel(A, B, gamma):
-        AA = np.sum(A**2, axis=1, keepdims=True)
-        BB = np.sum(B**2, axis=1, keepdims=True)
-        AB = np.dot(A, B.T)
-        dist_sq = AA + BB.T - 2 * AB
-        return np.exp(-gamma * np.clip(dist_sq, 0, None))
-
-    K_XX = compute_rbf_kernel(X, X, gamma)
-    K_YY = compute_rbf_kernel(Y, Y, gamma)
-    K_XY = compute_rbf_kernel(X, Y, gamma)
-
-    np.fill_diagonal(K_XX, 0)
-    np.fill_diagonal(K_YY, 0)
-
-    term1 = np.sum(K_XX) / (n * (n - 1)) if n > 1 else 0.0
-    term2 = np.sum(K_YY) / (m * (m - 1)) if m > 1 else 0.0
-    term3 = 2 * np.sum(K_XY) / (n * m)
-
-    mmd_sq = term1 + term2 - term3
-
-    return float(np.maximum(0.0, mmd_sq))
+    """Weighted squared scale-invariant RBF MMD; sample cap scales with sqrt(sf)."""
+    cols = _cols(columns)
+    cap = _scale(2_000, scaling_factor, power=0.5)
+    with _single_thread_context():
+        X, Y, wp, wq = _sample_2d(df_p, df_q, cols, cap, np.random.default_rng(random_state))
+        X, Y = _weighted_standardize(X, Y, wp, wq)
+        pool = np.vstack([X, Y])
+        pos = _dist_sq(pool, pool)
+        pos = pos[pos > 0.0]
+        med_dist = float(np.median(np.sqrt(pos))) if pos.size > 0 else 0.0
+        gamma = 1.0 / (2.0 * med_dist**2) if med_dist > 0.0 else 1.0
+        k_xx = np.exp(-gamma * _dist_sq(X, X))
+        k_yy = np.exp(-gamma * _dist_sq(Y, Y))
+        k_xy = np.exp(-gamma * _dist_sq(X, Y))
+        val = (
+            _weighted_off_diag_mean(k_xx, wp)
+            + _weighted_off_diag_mean(k_yy, wq)
+            - 2.0 * _weighted_pair_mean(k_xy, wp, wq)
+        )
+    return _squash_unbounded_01(val, normalize_01)
 
 
 def c2st(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
-    max_samples: int = 10_000,
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     random_state: int = 42,
     scaling_factor: float = 1.0,
+    normalize_01: bool = False,
 ) -> float:
-    """Make a multivariate Classifier-Two-Sample-Test (C2ST) across all specified columns.
-    
-    Returns a single number between 0.5 (minimally distinct data) and 1.0 (maximally distinct data).
-    """
-    sf = _validate_scaling_factor(scaling_factor)
-    cols = [c for c in columns if c in df_p.columns and c in df_q.columns]
-    if not cols:
-        raise ValueError("No matching columns found.")
+    """Weighted stratified k-fold CV Random Forest accuracy; samples and trees scale with sqrt(sf)."""
+    cols = _cols(columns)
+    cap = _scale(10_000, scaling_factor, power=0.5)
+    n_trees = _scale(20, scaling_factor, power=0.5)
+    with _single_thread_context():
+        X_p, X_q, wp, wq = _sample_2d(df_p, df_q, cols, cap, np.random.default_rng(random_state))
+        X = np.vstack([X_p, X_q])
+        y = np.concatenate([np.zeros(len(X_p), dtype=int), np.ones(len(X_q), dtype=int)])
+        w = np.concatenate([np.maximum(0.0, wp), np.maximum(0.0, wq)])
+        min_class_count = int(np.min(np.bincount(y)))
+        n_splits = min(5, min_class_count)
+        if n_splits < 2:
+            return 0.0 if normalize_01 else 0.5
 
-    # Scale forest size linearly and samples sublinearly, capped under ~4 GB
-    n_estimators = min(max(int(round(20 * sf)), 1), 1_000)
-    max_n_by_mem = int(MAX_MEMORY_BYTES / (max(len(cols), 1) * 8 * 4))
-    effective_max_samples = min(
-        int(round(max_samples * np.sqrt(sf))),
-        max_n_by_mem,
-        2_000_000,
-    )
-    effective_max_samples = max(effective_max_samples, 1)
+        cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+        fold_scores: list[float] = []
+        for train_idx, val_idx in cv.split(X, y):
+            pipe = make_pipeline(
+                StandardScaler(),
+                RandomForestClassifier(
+                    n_estimators=n_trees,
+                    max_depth=8,
+                    n_jobs=1,
+                    random_state=random_state,
+                ),
+            )
+            pipe.fit(X[train_idx], y[train_idx], randomforestclassifier__sample_weight=w[train_idx])
+            preds = pipe.predict(X[val_idx])
+            w_val = w[val_idx]
+            w_sum = float(np.sum(w_val))
+            if w_sum > 0.0:
+                fold_scores.append(float(np.sum(w_val * (preds == y[val_idx])) / w_sum))
+            else:
+                fold_scores.append(float(np.mean(preds == y[val_idx])))
 
-    rng = np.random.default_rng(random_state)
+        acc = float(np.mean(fold_scores)) if fold_scores else 0.5
 
-    p_indices = rng.choice(len(df_p), size=min(len(df_p), effective_max_samples), replace=False)
-    q_indices = rng.choice(len(df_q), size=min(len(df_q), effective_max_samples), replace=False)
-
-    p_subset = df_p.iloc[p_indices][cols]
-    q_subset = df_q.iloc[q_indices][cols]
-
-    X = pd.concat([p_subset, q_subset], axis=0)
-    y = np.array([0] * len(p_subset) + [1] * len(q_subset))
-
-    clf = RandomForestClassifier(
-        n_estimators=n_estimators, max_depth=8, n_jobs=-1, random_state=random_state
-    )
-    scores = cross_val_score(clf, X, y, cv=5, scoring="accuracy")
-
-    return float(scores.mean())
+    if normalize_01:
+        return _clamp_01(2.0 * abs(acc - 0.5))
+    return _clamp_01(acc)
 
 
 # C: Combinations
 # ---------------
 
+from collections.abc import Iterable
+from typing import Any
+import pandas as pd
+
+
 def evaluate_univariate_metrics(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     scaling_factor: float = 1.0,
+    normalize_01: bool = False,
     verbose: bool = True,
-) -> dict:
-    """Run all univariate column-wise metrics safely with error handling."""
+) -> dict[str, Any]:
+    """Run all weighted univariate column-wise metrics safely with error handling."""
     if verbose:
         print("Running univariate metrics (KS, Wasserstein, PSI, KL, JS)...")
-    
-    results = {}
-    
+
+    results: dict[str, Any] = {}
+
     metrics_to_run = {
-        "kolmogorov_smirnov": lambda: kolmogorov_smirnov_test(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor),
-        "wasserstein": lambda: wasserstein(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor),
-        "psi": lambda: population_stability_index(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor),
-        "kl_divergence": lambda: kl_divergence(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor),
-        "js_distance": lambda: js_distance(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor),
+        "kolmogorov_smirnov": lambda: kolmogorov_smirnov_test(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "wasserstein": lambda: wasserstein_distance(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "psi": lambda: population_stability_index(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "kl_divergence": lambda: kl_divergence(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "js_distance": lambda: js_distance(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
     }
 
     for name, func in metrics_to_run.items():
         try:
             results[name] = func()
         except Exception as e:
-            # Catch exceptions gracefully so other metrics still run
+            # Catch exceptions gracefully so other metrics still run.
             results[name] = {"error": str(e)}
-    
+
     if verbose:
         print("Univariate metrics complete.")
 
@@ -548,20 +719,70 @@ def evaluate_univariate_metrics(
 def evaluate_multivariate_metrics(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     scaling_factor: float = 1.0,
+    normalize_01: bool = False,
     verbose: bool = True,
-) -> dict:
-    """Run all multivariate joint distribution metrics safely with error handling."""
+) -> dict[str, Any]:
+    """Run all weighted multivariate joint distribution metrics safely with error handling."""
     if verbose:
-        print("Calculating multivariate metrics (Energy distance, MMD, C2ST)...")
+        print(
+            "Calculating multivariate metrics "
+            "(Wasserstein, PSI, KL, JS, Energy distance, MMD, C2ST)..."
+        )
 
-    results = {}
-    
+    results: dict[str, Any] = {}
+
     metrics_to_run = {
-        "energy_distance": lambda: energy_distance(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor),
-        "mmd": lambda: maximum_mean_discrepancy(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor),
-        "c2st": lambda: c2st(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor),
+        "wasserstein": lambda: wasserstein_distance_multivariate(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "psi": lambda: psi_multivariate(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "kl_divergence": lambda: kl_divergence_multivariate(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "js_distance": lambda: js_distance_multivariate(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "energy_distance": lambda: energy_distance(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "mmd": lambda: mmd_squared(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
+        "c2st": lambda: c2st(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+        ),
     }
 
     for name, func in metrics_to_run.items():
@@ -579,20 +800,35 @@ def evaluate_multivariate_metrics(
 def evaluate_all_metrics(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
-    columns: set = {"ekin", "x", "y", "z", "ux", "uy", "uz"},
+    columns: Iterable[str] = DEFAULT_COLUMNS,
     scaling_factor: float = 1.0,
+    normalize_01: bool = False,
     verbose: bool = True,
-) -> dict:
+) -> dict[str, Any]:
     """Master wrapper that safely evaluates both univariate and multivariate suites.
-    Set scaling factor to a value larger than 1 to increase the amount/difficulty of computation.
+
+    Set scaling_factor to a value larger than 1 to increase the amount/difficulty of computation.
     """
-    
     if verbose:
         print("Starting evaluation of all univariate and multivariate metrics...")
-    
+
     return {
-        "univariate": evaluate_univariate_metrics(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor, verbose=verbose),
-        "multivariate": evaluate_multivariate_metrics(df_p=df_p, df_q=df_q, columns=columns, scaling_factor=scaling_factor, verbose=verbose),
+        "univariate": evaluate_univariate_metrics(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+            verbose=verbose,
+        ),
+        "multivariate": evaluate_multivariate_metrics(
+            df_p=df_p,
+            df_q=df_q,
+            columns=columns,
+            scaling_factor=scaling_factor,
+            normalize_01=normalize_01,
+            verbose=verbose,
+        ),
     }
 
 
