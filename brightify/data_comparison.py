@@ -26,8 +26,6 @@ from scipy.stats import entropy
 from scipy.stats import wasserstein_distance as _scipy_wasserstein
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import StratifiedKFold
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 
 try:
     from threadpoolctl import threadpool_limits as _threadpool_limits
@@ -141,16 +139,26 @@ def _bounds_1d(p: np.ndarray, q: np.ndarray) -> tuple[float, float]:
     return lo, hi
 
 
+def _fit_weighted_scaler(X: np.ndarray, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    w_norm = _normalize_weights(w)
+    mean = np.sum(X * w_norm[:, None], axis=0)
+    var = np.sum(w_norm[:, None] * ((X - mean) ** 2), axis=0)
+    raw_std = np.sqrt(np.maximum(0.0, var))
+    std = np.where(raw_std > 0.0, raw_std, 1.0)
+    return mean, std
+
+
+def _apply_weighted_scaler(X: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
+    return (X - mean) / std
+
+
 def _weighted_standardize(
     X: np.ndarray, Y: np.ndarray, wx: np.ndarray, wy: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     combined = np.vstack([X, Y])
-    w_norm = _normalize_weights(np.concatenate([wx, wy]))
-    mean = np.sum(combined * w_norm[:, None], axis=0)
-    var = np.sum(w_norm[:, None] * ((combined - mean) ** 2), axis=0)
-    raw_std = np.sqrt(np.maximum(0.0, var))
-    std = np.where(raw_std > 0.0, raw_std, 1.0)
-    return (X - mean) / std, (Y - mean) / std
+    w_combined = np.concatenate([wx, wy])
+    mean, std = _fit_weighted_scaler(combined, w_combined)
+    return _apply_weighted_scaler(X, mean, std), _apply_weighted_scaler(Y, mean, std)
 
 
 def _dist_sq(A: np.ndarray, B: np.ndarray) -> np.ndarray:
@@ -192,11 +200,11 @@ def _weighted_ks_stat(p: np.ndarray, wp: np.ndarray, q: np.ndarray, wq: np.ndarr
     wq_sorted = wq_norm[order_q]
 
     grid = np.sort(np.concatenate([p_sorted, q_sorted]))
-    cdf_p = np.cumsum(wp_sorted)[np.searchsorted(p_sorted, grid, side="right") - 1]
-    cdf_p = np.where(np.searchsorted(p_sorted, grid, side="right") == 0, 0.0, cdf_p)
+    idx_p = np.searchsorted(p_sorted, grid, side="right") - 1
+    cdf_p = np.where(idx_p < 0, 0.0, np.cumsum(wp_sorted)[np.maximum(0, idx_p)])
 
-    cdf_q = np.cumsum(wq_sorted)[np.searchsorted(q_sorted, grid, side="right") - 1]
-    cdf_q = np.where(np.searchsorted(q_sorted, grid, side="right") == 0, 0.0, cdf_q)
+    idx_q = np.searchsorted(q_sorted, grid, side="right") - 1
+    cdf_q = np.where(idx_q < 0, 0.0, np.cumsum(wq_sorted)[np.maximum(0, idx_q)])
 
     return float(np.max(np.abs(cdf_p - cdf_q)))
 
@@ -219,7 +227,6 @@ def _weighted_quantiles(values: np.ndarray, weights: np.ndarray, quantiles: np.n
     v_sorted = values[order]
     w_norm = _normalize_weights(weights[order])
     cdf = np.cumsum(w_norm)
-    # Midpoint positions for smoother quantile interpolation
     midpoints = cdf - 0.5 * w_norm
     q_frac = np.clip(quantiles / 100.0, 0.0, 1.0)
     return np.interp(q_frac, midpoints, v_sorted)
@@ -618,17 +625,18 @@ def c2st(
         cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
         fold_scores: list[float] = []
         for train_idx, val_idx in cv.split(X, y):
-            pipe = make_pipeline(
-                StandardScaler(),
-                RandomForestClassifier(
-                    n_estimators=n_trees,
-                    max_depth=8,
-                    n_jobs=1,
-                    random_state=random_state,
-                ),
+            mean, std = _fit_weighted_scaler(X[train_idx], w[train_idx])
+            X_train_scaled = _apply_weighted_scaler(X[train_idx], mean, std)
+            X_val_scaled = _apply_weighted_scaler(X[val_idx], mean, std)
+
+            clf = RandomForestClassifier(
+                n_estimators=n_trees,
+                max_depth=8,
+                n_jobs=1,
+                random_state=random_state,
             )
-            pipe.fit(X[train_idx], y[train_idx], randomforestclassifier__sample_weight=w[train_idx])
-            preds = pipe.predict(X[val_idx])
+            clf.fit(X_train_scaled, y[train_idx], sample_weight=w[train_idx])
+            preds = clf.predict(X_val_scaled)
             w_val = w[val_idx]
             w_sum = float(np.sum(w_val))
             if w_sum > 0.0:
