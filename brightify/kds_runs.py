@@ -92,7 +92,12 @@ class RunResult:
         self.generated_mcpl = Path(generated_mcpl) if generated_mcpl else None
         self.stages = dict(stages or {})
         self.timings = dict(timings or {})
+        self.sort_stages_and_timings()
         self.comparisons = list(comparisons or [])
+
+    def sort_stages_and_timings(self):
+        self.stages = {k: v for k, v in sorted(self.stages.items(), key=lambda item: item[1].get("started_at", ""))}
+        self.timings = {k: v for k, v in sorted(self.timings.items(), key=lambda item: self.stages.get(item[0], {}).get("started_at", ""))}
 
     @property
     def status(self):
@@ -141,6 +146,7 @@ class ComparisonResult:
         reference_path,
         columns,
         scaling_factor,
+        normalize_01,
         metrics,
         created_at=None,
     ):
@@ -150,6 +156,7 @@ class ComparisonResult:
         self.reference_path = Path(reference_path)
         self.columns = tuple(columns)
         self.scaling_factor = scaling_factor
+        self.normalize_01 = normalize_01
         self.metrics = metrics
         self.created_at = created_at or _timestamp()
 
@@ -161,6 +168,7 @@ class ComparisonResult:
             "reference_path": str(self.reference_path),
             "columns": list(self.columns),
             "scaling_factor": _json_safe(self.scaling_factor),
+            "normalize_01": self.normalize_01,
             "metrics": _json_safe(self.metrics),
             "created_at": self.created_at,
         }
@@ -174,20 +182,19 @@ class ComparisonResult:
             reference_path=data["reference_path"],
             columns=data["columns"],
             scaling_factor=data["scaling_factor"],
+            normalize_01=data["normalize_01"],
             metrics=data["metrics"],
             created_at=data.get("created_at"),
         )
 
-    def plot(self, metric, columns=None, ax=None):
+    def plot(self, group, metric, columns=None, ax=None):
         """Plot one metric's per-column values and return ``(figure, axes)``."""
         import matplotlib.pyplot as plt
 
         values = None
-        for group in ("univariate", "multivariate"):
-            group_metrics = self.metrics.get(group, {})
-            if metric in group_metrics:
-                values = group_metrics[metric]
-                break
+        group_metrics = self.metrics.get(group, {})
+        if metric in group_metrics:
+            values = group_metrics[metric]
         if values is None:
             raise KeyError("Metric {!r} is not present in this comparison".format(metric))
 
@@ -329,6 +336,7 @@ class Run:
     def _begin_stage(self, name):
         stage = {"status": "running", "started_at": _timestamp()}
         self.result.stages[name] = stage
+        self.result.sort_stages_and_timings()
         self.save()
         return time.perf_counter()
 
@@ -340,6 +348,7 @@ class Run:
         if error is not None:
             stage["error"] = "{}: {}".format(type(error).__name__, error)
         self.result.timings[name] = stage["duration_seconds"]
+        self.result.sort_stages_and_timings()
         self.save()
 
     def fit(self, **overrides):
@@ -400,6 +409,7 @@ class Run:
         reference,
         columns=None,
         scaling_factor=1.0,
+        normalize_01=True,
         verbose=False,
     ):
         """Compare generated data to another run or an MCPL file.
@@ -426,7 +436,7 @@ class Run:
         stage_name = "compare_{}".format(len(self.result.comparisons) + 1)
         started = self._begin_stage(stage_name)
         try:
-            columns_to_read = set(selected_columns)
+            columns_to_read = set(selected_columns) | {"weight"}
             generated_data = data_augmentation.read_df_from_mcpl(
                 generated_path, columns=columns_to_read
             )
@@ -436,8 +446,9 @@ class Run:
             metrics = data_comparison.evaluate_all_metrics(
                 df_p=generated_data,
                 df_q=reference_data,
-                columns=set(selected_columns),
+                columns=list(dict.fromkeys(selected_columns)),  # preserves order (or use selected_columns directly)
                 scaling_factor=scaling_factor,
+                normalize_01=normalize_01,  # set to True if you want all outputs in [0, 1]
                 verbose=verbose,
             )
             comparison = ComparisonResult(
@@ -447,6 +458,7 @@ class Run:
                 reference_path=reference_path,
                 columns=selected_columns,
                 scaling_factor=scaling_factor,
+                normalize_01=normalize_01,
                 metrics=metrics,
             )
             self.result.comparisons.append(comparison.to_dict())
@@ -456,21 +468,24 @@ class Run:
         self._finish_stage(stage_name, started)
         return comparison
 
-    def plot_metrics(self, metric, comparison_index=-1, columns=None, ax=None):
-        """Plot a metric from a saved comparison and return ``(figure, axes)``."""
+    def plot_metrics(self, group="univariate", metric="wasserstein", comparison_index=-1, columns=None, ax=None):
+        """Plot a metric from a saved comparison and return ``(figure, axes)``.
+        Allowed values for ``group`` are ``"univariate"`` and ``"multivariate"``.
+        """
         try:
             data = self.result.comparisons[comparison_index]
         except IndexError:
             raise IndexError("This run has no comparison at that index")
-        return ComparisonResult.from_dict(data).plot(metric, columns=columns, ax=ax)
+        return ComparisonResult.from_dict(data).plot(group, metric, columns=columns, ax=ax)
 
 
-def compare_runs(run, reference, columns=None, scaling_factor=1.0, verbose=False):
+def compare_runs(run, reference, columns=None, scaling_factor=1.0, normalize_01=True, verbose=False):
     """Convenience function equivalent to ``run.compare_to(reference, ...)``."""
     return run.compare_to(
         reference=reference,
         columns=columns,
         scaling_factor=scaling_factor,
+        normalize_01=normalize_01,
         verbose=verbose,
     )
 
