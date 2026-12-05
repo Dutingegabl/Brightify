@@ -519,6 +519,7 @@ def fit(mcpl_file_path, xml_file_path,
         bw_file_path = None,
         copy_from_xml_path = None,
         copy_fields = None,
+        pt="n",
         trasl = None,
         rot = None,
         switch_x2z = False,
@@ -546,6 +547,7 @@ def fit(mcpl_file_path, xml_file_path,
     Available fields: "J", "kernel", "PList", "Geom", "scaling", "BW". None means all fields.
     
     plist parameters:
+    - pt: particle string shorthand e.g. "n"
     - trasl: translation. Overridden by value in copy xml "PList".
     - rot: rotation. Overridden by value in copy xml "PList".
     - switch_x2z: Overriden by value in copy xml "PList".
@@ -601,7 +603,7 @@ def fit(mcpl_file_path, xml_file_path,
         plist = copy_dict["PList"]
     else:
         plist = kds.PList(str(Path(mcpl_file_path).absolute()),
-        pt="n",
+        pt=pt,
         trasl=trasl, rot=rot, # Note here we enter trasl and rot.
         switch_x2z=switch_x2z)
     # Update trasl and rot.
