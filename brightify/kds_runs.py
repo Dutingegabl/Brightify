@@ -8,7 +8,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-
+import matplotlib.pyplot as plt
 from brightify import data_augmentation, data_comparison
 
 
@@ -189,7 +189,6 @@ class ComparisonResult:
 
     def plot(self, group, metric, columns=None, ax=None):
         """Plot one metric's per-column values and return ``(figure, axes)``."""
-        import matplotlib.pyplot as plt
 
         values = None
         group_metrics = self.metrics.get(group, {})
@@ -228,6 +227,276 @@ class ComparisonResult:
         ax.set_title("{}: {} vs {}".format(metric, self.run_id, self.reference_id))
         figure.tight_layout()
         return figure, ax
+
+
+class Run:
+    """One reproducible fit/resample run and its persisted results.
+
+    ``run_dir`` is dedicated to this run. Its ``run.json`` manifest is updated
+    as stages finish; MCPL and XML files remain separate, normal artifacts.
+    """
+
+    def __init__(
+        self,
+        input_mcpl,
+        run_dir,
+        fit_parameters=None,
+        name=None,
+        run_id=None,
+    ):
+        self.id = run_id or uuid.uuid4().hex
+        self.name = name or self.id
+        self.input_mcpl = Path(input_mcpl).expanduser().resolve()
+        self.run_dir = Path(run_dir).expanduser().resolve()
+        self.model_path = self.run_dir / "model.xml"
+        self.bws_path = self.run_dir / "model.bws"
+        self.generated_mcpl_path = self.run_dir / "generated.mcpl.gz"
+        self.fit_parameters = dict(fit_parameters or {})
+        self.resample_parameters = {}
+        self.created_at = _timestamp()
+        self.result = RunResult()
+        self.metadata_path = self.run_dir / "run.json"
+
+        if self.metadata_path.exists():
+            raise FileExistsError(
+                "Run manifest already exists: {}".format(self.metadata_path)
+            )
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.save()
+
+    @property
+    def status(self):
+        return self.result.status
+
+    def to_dict(self):
+        return {
+            "metadata_version": METADATA_VERSION,
+            "id": self.id,
+            "name": self.name,
+            "created_at": self.created_at,
+            "input_mcpl": _file_info(self.input_mcpl),
+            "run_dir": str(self.run_dir),
+            "fit_parameters": _json_safe(self.fit_parameters),
+            "resample_parameters": _json_safe(self.resample_parameters),
+            "result": self.result.to_dict(),
+        }
+
+    def save(self):
+        """Atomically write the run manifest and return its path."""
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_path = tempfile.mkstemp(
+            prefix=".run-", suffix=".json.tmp", dir=str(self.run_dir)
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+                json.dump(self.to_dict(), file, indent=2, sort_keys=True)
+                file.write("\n")
+            os.replace(temporary_path, str(self.metadata_path))
+        except Exception:
+            if os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+            raise
+        return self.metadata_path
+
+    @classmethod
+    def load(cls, manifest_path):
+        """Load a manifest for inspection and comparisons.
+
+        Arbitrary runtime objects in parameters, such as KDSource geometry
+        instances, are preserved as descriptive JSON data, not reconstructed.
+        """
+        manifest_path = Path(manifest_path).expanduser().resolve()
+        with manifest_path.open("r", encoding="utf-8") as file:
+            data = json.load(file)
+        version = data.get("metadata_version")
+        if version != METADATA_VERSION:
+            raise ValueError(
+                "Unsupported run metadata version: {!r}".format(version)
+            )
+
+        run = cls.__new__(cls)
+        run.id = data["id"]
+        run.name = data.get("name", run.id)
+        run.created_at = data["created_at"]
+        run.input_mcpl = Path(data["input_mcpl"]["path"])
+        run.run_dir = Path(data.get("run_dir", manifest_path.parent))
+        run.fit_parameters = data.get("fit_parameters", {})
+        run.resample_parameters = data.get("resample_parameters", {})
+        result_data = data.get("result", {})
+        run.result = RunResult.from_dict(result_data)
+        run.model_path = run.result.model_path or run.run_dir / "model.xml"
+        run.bws_path = run.result.bws_path or run.run_dir / "model.bws"
+        run.generated_mcpl_path = (
+            run.result.generated_mcpl or run.run_dir / "generated.mcpl.gz"
+        )
+        run.metadata_path = manifest_path
+        return run
+
+    def _begin_stage(self, name):
+        stage = {"status": "running", "started_at": _timestamp()}
+        self.result.stages[name] = stage
+        self.result.sort_stages_and_timings()
+        self.save()
+        return time.perf_counter()
+
+    def _finish_stage(self, name, started, error=None):
+        stage = self.result.stages[name]
+        stage["finished_at"] = _timestamp()
+        stage["duration_seconds"] = time.perf_counter() - started
+        stage["status"] = "failed" if error is not None else "completed"
+        if error is not None:
+            stage["error"] = "{}: {}".format(type(error).__name__, error)
+        self.result.timings[name] = stage["duration_seconds"]
+        self.result.sort_stages_and_timings()
+        self.save()
+
+    def fit(self, **overrides):
+        """Fit a KDSource model using ``data_augmentation.fit``."""
+        if not self.input_mcpl.is_file():
+            raise FileNotFoundError("Input MCPL file not found: {}".format(self.input_mcpl))
+        if self.model_path.exists():
+            raise FileExistsError("Model file already exists: {}".format(self.model_path))
+        if self.bws_path.exists():
+            raise FileExistsError("Bandwidths file already exists: {}".format(self.bws_path))
+
+
+        self.fit_parameters.update(overrides)
+        started = self._begin_stage("fit")
+        try:
+            model_path, bws_path = data_augmentation.fit(
+                mcpl_file_path=str(self.input_mcpl),
+                xml_file_path=str(self.model_path),
+                bw_file_path=str(self.bws_path),
+                **self.fit_parameters
+            )
+        except Exception as error:
+            self._finish_stage("fit", started, error)
+            raise
+        self.result.model_path = Path(model_path)
+        self.result.bws_path = Path(bws_path) if bws_path is not None else None
+        self._finish_stage("fit", started)
+        return self.result.model_path, self.result.bws_path
+
+    def resample(self, amount, rng=None, overwrite_if_exists=False):
+        """Generate an MCPL file from this run's fitted model."""
+        if self.result.model_path is None or not self.result.model_path.is_file():
+            raise RuntimeError("Fit a model successfully before resampling")
+        if self.generated_mcpl_path.exists() and not overwrite_if_exists:
+            raise FileExistsError(
+                "Generated MCPL file already exists: {}".format(self.generated_mcpl_path)
+            )
+
+        self.resample_parameters = {"amount": amount, "rng": _json_safe(rng)}
+        started = self._begin_stage("resample")
+        try:
+            data_augmentation.resample(
+                xml_file_path=str(self.result.model_path),
+                mcpl_file_path=str(self.generated_mcpl_path),
+                amount=amount,
+                rng=rng,
+                overwrite_if_exists=overwrite_if_exists,
+            )
+        except Exception as error:
+            self._finish_stage("resample", started, error)
+            raise
+        self.result.generated_mcpl = self.generated_mcpl_path
+        self._finish_stage("resample", started)
+        return self.result.generated_mcpl
+
+    def compare_to(
+        self,
+        reference,
+        columns=None,
+        scaling_factor=1.0,
+        normalize_01=True,
+        verbose=False,
+    ):
+        """Compare generated data to another run or an MCPL file.
+
+        For a reference ``Run``, its generated MCPL is preferred, falling back
+        to its input MCPL when it has not generated an output.
+        """
+        generated_path = self.result.generated_mcpl
+        if generated_path is None or not generated_path.is_file():
+            raise RuntimeError("Resample data successfully before comparing this run")
+
+        if isinstance(reference, Run):
+            reference_path = reference.result.generated_mcpl or reference.input_mcpl
+            reference_id = reference.id
+        else:
+            reference_path = Path(reference).expanduser().resolve()
+            reference_id = None
+        if not Path(reference_path).is_file():
+            raise FileNotFoundError("Reference MCPL file not found: {}".format(reference_path))
+
+        selected_columns = tuple(
+            DEFAULT_COMPARISON_COLUMNS if columns is None else columns
+        )
+        stage_name = "compare_{}".format(len(self.result.comparisons) + 1)
+        started = self._begin_stage(stage_name)
+        try:
+            columns_to_read = set(selected_columns) | {"weight"}
+            generated_data = data_augmentation.read_df_from_mcpl(
+                generated_path, columns=columns_to_read
+            )
+            reference_data = data_augmentation.read_df_from_mcpl(
+                reference_path, columns=columns_to_read
+            )
+            metrics = data_comparison.evaluate_all_metrics(
+                df_p=generated_data,
+                df_q=reference_data,
+                columns=list(dict.fromkeys(selected_columns)),  # preserves order (or use selected_columns directly)
+                scaling_factor=scaling_factor,
+                normalize_01=normalize_01,  # set to True if you want all outputs in [0, 1]
+                verbose=verbose,
+            )
+            comparison = ComparisonResult(
+                run_id=self.id,
+                reference_id=reference_id or str(reference_path),
+                generated_path=generated_path,
+                reference_path=reference_path,
+                columns=selected_columns,
+                scaling_factor=scaling_factor,
+                normalize_01=normalize_01,
+                metrics=metrics,
+            )
+            self.result.comparisons.append(comparison.to_dict())
+        except Exception as error:
+            self._finish_stage(stage_name, started, error)
+            raise
+        self._finish_stage(stage_name, started)
+        return comparison
+
+    def plot_metrics(self, group="univariate", metric="wasserstein", comparison_index=-1, columns=None, ax=None):
+        """Plot a metric from a saved comparison and return ``(figure, axes)``.
+        Allowed values for ``group`` are ``"univariate"`` and ``"multivariate"``.
+        """
+        try:
+            data = self.result.comparisons[comparison_index]
+        except IndexError:
+            raise IndexError("This run has no comparison at that index")
+        return ComparisonResult.from_dict(data).plot(group, metric, columns=columns, ax=ax)
+
+    @classmethod
+    def analyze_runs(cls, runs):
+        """Aggregate every saved comparison across runs into goodness insights.
+
+        Normalized metrics are combined as ``1 - mean(error)`` so zero error
+        contributes the best score. Otherwise, metrics are combined using
+        per-metric ranks to avoid scale differences dominating the result.
+        """
+        return RunsAnalysis(runs)
+
+
+def compare_runs(run, reference, columns=None, scaling_factor=1.0, normalize_01=True, verbose=False):
+    """Convenience function equivalent to ``run.compare_to(reference, ...)``."""
+    return run.compare_to(
+        reference=reference,
+        columns=columns,
+        scaling_factor=scaling_factor,
+        normalize_01=normalize_01,
+        verbose=verbose,
+    )
 
 
 class RunsAnalysis:
@@ -594,7 +863,6 @@ class RunsAnalysis:
 
     def plot_goodness(self, reference=None, ax=None):
         """Plot run scores for one reference dataset (path or reference id)."""
-        import matplotlib.pyplot as plt
 
         reference_key = self._select_reference(reference)
         group = self.references[reference_key]
@@ -619,7 +887,6 @@ class RunsAnalysis:
 
     def plot_parameter(self, parameter, reference=None, ax=None):
         """Plot parameter goodness for one reference dataset (path or id)."""
-        import matplotlib.pyplot as plt
 
         reference_key = self._select_reference(reference)
         group = self.references[reference_key]
@@ -655,276 +922,6 @@ class RunsAnalysis:
         ax.set_title("Goodness by {}".format(parameter))
         figure.tight_layout()
         return figure, ax
-
-
-class Run:
-    """One reproducible fit/resample run and its persisted results.
-
-    ``run_dir`` is dedicated to this run. Its ``run.json`` manifest is updated
-    as stages finish; MCPL and XML files remain separate, normal artifacts.
-    """
-
-    def __init__(
-        self,
-        input_mcpl,
-        run_dir,
-        fit_parameters=None,
-        name=None,
-        run_id=None,
-    ):
-        self.id = run_id or uuid.uuid4().hex
-        self.name = name or self.id
-        self.input_mcpl = Path(input_mcpl).expanduser().resolve()
-        self.run_dir = Path(run_dir).expanduser().resolve()
-        self.model_path = self.run_dir / "model.xml"
-        self.bws_path = self.run_dir / "model.bws"
-        self.generated_mcpl_path = self.run_dir / "generated.mcpl.gz"
-        self.fit_parameters = dict(fit_parameters or {})
-        self.resample_parameters = {}
-        self.created_at = _timestamp()
-        self.result = RunResult()
-        self.metadata_path = self.run_dir / "run.json"
-
-        if self.metadata_path.exists():
-            raise FileExistsError(
-                "Run manifest already exists: {}".format(self.metadata_path)
-            )
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        self.save()
-
-    @property
-    def status(self):
-        return self.result.status
-
-    def to_dict(self):
-        return {
-            "metadata_version": METADATA_VERSION,
-            "id": self.id,
-            "name": self.name,
-            "created_at": self.created_at,
-            "input_mcpl": _file_info(self.input_mcpl),
-            "run_dir": str(self.run_dir),
-            "fit_parameters": _json_safe(self.fit_parameters),
-            "resample_parameters": _json_safe(self.resample_parameters),
-            "result": self.result.to_dict(),
-        }
-
-    def save(self):
-        """Atomically write the run manifest and return its path."""
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_path = tempfile.mkstemp(
-            prefix=".run-", suffix=".json.tmp", dir=str(self.run_dir)
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-                json.dump(self.to_dict(), file, indent=2, sort_keys=True)
-                file.write("\n")
-            os.replace(temporary_path, str(self.metadata_path))
-        except Exception:
-            if os.path.exists(temporary_path):
-                os.unlink(temporary_path)
-            raise
-        return self.metadata_path
-
-    @classmethod
-    def load(cls, manifest_path):
-        """Load a manifest for inspection and comparisons.
-
-        Arbitrary runtime objects in parameters, such as KDSource geometry
-        instances, are preserved as descriptive JSON data, not reconstructed.
-        """
-        manifest_path = Path(manifest_path).expanduser().resolve()
-        with manifest_path.open("r", encoding="utf-8") as file:
-            data = json.load(file)
-        version = data.get("metadata_version")
-        if version != METADATA_VERSION:
-            raise ValueError(
-                "Unsupported run metadata version: {!r}".format(version)
-            )
-
-        run = cls.__new__(cls)
-        run.id = data["id"]
-        run.name = data.get("name", run.id)
-        run.created_at = data["created_at"]
-        run.input_mcpl = Path(data["input_mcpl"]["path"])
-        run.run_dir = Path(data.get("run_dir", manifest_path.parent))
-        run.fit_parameters = data.get("fit_parameters", {})
-        run.resample_parameters = data.get("resample_parameters", {})
-        result_data = data.get("result", {})
-        run.result = RunResult.from_dict(result_data)
-        run.model_path = run.result.model_path or run.run_dir / "model.xml"
-        run.bws_path = run.result.bws_path or run.run_dir / "model.bws"
-        run.generated_mcpl_path = (
-            run.result.generated_mcpl or run.run_dir / "generated.mcpl.gz"
-        )
-        run.metadata_path = manifest_path
-        return run
-
-    def _begin_stage(self, name):
-        stage = {"status": "running", "started_at": _timestamp()}
-        self.result.stages[name] = stage
-        self.result.sort_stages_and_timings()
-        self.save()
-        return time.perf_counter()
-
-    def _finish_stage(self, name, started, error=None):
-        stage = self.result.stages[name]
-        stage["finished_at"] = _timestamp()
-        stage["duration_seconds"] = time.perf_counter() - started
-        stage["status"] = "failed" if error is not None else "completed"
-        if error is not None:
-            stage["error"] = "{}: {}".format(type(error).__name__, error)
-        self.result.timings[name] = stage["duration_seconds"]
-        self.result.sort_stages_and_timings()
-        self.save()
-
-    def fit(self, **overrides):
-        """Fit a KDSource model using ``data_augmentation.fit``."""
-        if not self.input_mcpl.is_file():
-            raise FileNotFoundError("Input MCPL file not found: {}".format(self.input_mcpl))
-        if self.model_path.exists():
-            raise FileExistsError("Model file already exists: {}".format(self.model_path))
-        if self.bws_path.exists():
-            raise FileExistsError("Bandwidths file already exists: {}".format(self.bws_path))
-
-
-        self.fit_parameters.update(overrides)
-        started = self._begin_stage("fit")
-        try:
-            model_path, bws_path = data_augmentation.fit(
-                mcpl_file_path=str(self.input_mcpl),
-                xml_file_path=str(self.model_path),
-                bw_file_path=str(self.bws_path),
-                **self.fit_parameters
-            )
-        except Exception as error:
-            self._finish_stage("fit", started, error)
-            raise
-        self.result.model_path = Path(model_path)
-        self.result.bws_path = Path(bws_path) if bws_path is not None else None
-        self._finish_stage("fit", started)
-        return self.result.model_path, self.result.bws_path
-
-    def resample(self, amount, rng=None, overwrite_if_exists=False):
-        """Generate an MCPL file from this run's fitted model."""
-        if self.result.model_path is None or not self.result.model_path.is_file():
-            raise RuntimeError("Fit a model successfully before resampling")
-        if self.generated_mcpl_path.exists() and not overwrite_if_exists:
-            raise FileExistsError(
-                "Generated MCPL file already exists: {}".format(self.generated_mcpl_path)
-            )
-
-        self.resample_parameters = {"amount": amount, "rng": _json_safe(rng)}
-        started = self._begin_stage("resample")
-        try:
-            data_augmentation.resample(
-                xml_file_path=str(self.result.model_path),
-                mcpl_file_path=str(self.generated_mcpl_path),
-                amount=amount,
-                rng=rng,
-                overwrite_if_exists=overwrite_if_exists,
-            )
-        except Exception as error:
-            self._finish_stage("resample", started, error)
-            raise
-        self.result.generated_mcpl = self.generated_mcpl_path
-        self._finish_stage("resample", started)
-        return self.result.generated_mcpl
-
-    def compare_to(
-        self,
-        reference,
-        columns=None,
-        scaling_factor=1.0,
-        normalize_01=True,
-        verbose=False,
-    ):
-        """Compare generated data to another run or an MCPL file.
-
-        For a reference ``Run``, its generated MCPL is preferred, falling back
-        to its input MCPL when it has not generated an output.
-        """
-        generated_path = self.result.generated_mcpl
-        if generated_path is None or not generated_path.is_file():
-            raise RuntimeError("Resample data successfully before comparing this run")
-
-        if isinstance(reference, Run):
-            reference_path = reference.result.generated_mcpl or reference.input_mcpl
-            reference_id = reference.id
-        else:
-            reference_path = Path(reference).expanduser().resolve()
-            reference_id = None
-        if not Path(reference_path).is_file():
-            raise FileNotFoundError("Reference MCPL file not found: {}".format(reference_path))
-
-        selected_columns = tuple(
-            DEFAULT_COMPARISON_COLUMNS if columns is None else columns
-        )
-        stage_name = "compare_{}".format(len(self.result.comparisons) + 1)
-        started = self._begin_stage(stage_name)
-        try:
-            columns_to_read = set(selected_columns) | {"weight"}
-            generated_data = data_augmentation.read_df_from_mcpl(
-                generated_path, columns=columns_to_read
-            )
-            reference_data = data_augmentation.read_df_from_mcpl(
-                reference_path, columns=columns_to_read
-            )
-            metrics = data_comparison.evaluate_all_metrics(
-                df_p=generated_data,
-                df_q=reference_data,
-                columns=list(dict.fromkeys(selected_columns)),  # preserves order (or use selected_columns directly)
-                scaling_factor=scaling_factor,
-                normalize_01=normalize_01,  # set to True if you want all outputs in [0, 1]
-                verbose=verbose,
-            )
-            comparison = ComparisonResult(
-                run_id=self.id,
-                reference_id=reference_id or str(reference_path),
-                generated_path=generated_path,
-                reference_path=reference_path,
-                columns=selected_columns,
-                scaling_factor=scaling_factor,
-                normalize_01=normalize_01,
-                metrics=metrics,
-            )
-            self.result.comparisons.append(comparison.to_dict())
-        except Exception as error:
-            self._finish_stage(stage_name, started, error)
-            raise
-        self._finish_stage(stage_name, started)
-        return comparison
-
-    def plot_metrics(self, group="univariate", metric="wasserstein", comparison_index=-1, columns=None, ax=None):
-        """Plot a metric from a saved comparison and return ``(figure, axes)``.
-        Allowed values for ``group`` are ``"univariate"`` and ``"multivariate"``.
-        """
-        try:
-            data = self.result.comparisons[comparison_index]
-        except IndexError:
-            raise IndexError("This run has no comparison at that index")
-        return ComparisonResult.from_dict(data).plot(group, metric, columns=columns, ax=ax)
-
-    @classmethod
-    def analyze_runs(cls, runs):
-        """Aggregate every saved comparison across runs into goodness insights.
-
-        Normalized metrics are combined as ``1 - mean(error)`` so zero error
-        contributes the best score. Otherwise, metrics are combined using
-        per-metric ranks to avoid scale differences dominating the result.
-        """
-        return RunsAnalysis(runs)
-
-
-def compare_runs(run, reference, columns=None, scaling_factor=1.0, normalize_01=True, verbose=False):
-    """Convenience function equivalent to ``run.compare_to(reference, ...)``."""
-    return run.compare_to(
-        reference=reference,
-        columns=columns,
-        scaling_factor=scaling_factor,
-        normalize_01=normalize_01,
-        verbose=verbose,
-    )
 
 
 __all__ = [
