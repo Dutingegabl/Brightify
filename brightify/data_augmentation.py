@@ -564,7 +564,7 @@ def fit(mcpl_file_path, xml_file_path,
     - kernel: "gaussian", "epa" or "box". Overridden by value in copy xml "kernel".
     
     fit parameters:
-    - N: number of particles used at most for the fitting (-1 means all particles)
+    - N: number of particles (of type "pt") used at most for the fitting (-1 means all particles)
     - skip:
     - scaling: length 8 vector (for variables ekin, x, y, z, ux, uy, uz, time)
     - importance: length 8 vector (for variables ekin, x, y, z, ux, uy, uz, time). 
@@ -649,7 +649,9 @@ def fit(mcpl_file_path, xml_file_path,
     fitting_parameters = {"N":N, "skip":skip,
      "scaling":scaling, "importance":importance,
      "bw_method":None} # using bw_method = None, so the bw optimization is skipped if source.bw_method is None too.
-    if source.bw_method is not None:
+    
+    grids = [0]
+    if not len(bw_kwargs) == 0: 
         # filter bw_kwargs so nothing crashes.
         allowed_bw_kwargs_all = {"weightfun", "maskfun"} # optimize_bw()
         allowed_bw_kwargs_auto = {"grid", "Nmlcv", "Nbatch", "Nknn", "show", "n_splits"} # bw_auto()
@@ -663,10 +665,22 @@ def fit(mcpl_file_path, xml_file_path,
                     or (bw == "knn" and k in allowed_bw_kwargs_knn)
                     or (bw == "mlcv" and k in allowed_bw_kwargs_mlcv)}
         print("bw_kwargs that were accepted are:", str(bw_kwargs))
-        fitting_parameters = fitting_parameters | bw_kwargs
 
-    # the fit call below sets the source.scaling variable (which the constructor doesnt do)
-    source.fit(**fitting_parameters) # does not require kernel
+        if "grid" in bw_kwargs:
+            grids = [bw_kwargs["grid"]] # length 1
+        else:
+            grids = [np.logspace(-0.1*(10*(i**0.5)+1), 0.1*(10*(i**0.5)**0.5+1), 10) for i in range(5)]
+
+    for i_attempt, g in enumerate(grids):
+        if not g == 0:
+            bw_kwargs["grid"] = g
+        try:
+            # the fit call below sets the source.scaling variable (which the constructor doesnt do)
+            source.fit(**fitting_parameters, **bw_kwargs) # does not require kernel
+        except:
+            print("FAIL attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs))
+        else:
+            print("SUCCESS attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs))
 
     source.save(xmlfilename=xml_file_path, bwfile=bw_file_path, adjust_N=adjust_N)
 
