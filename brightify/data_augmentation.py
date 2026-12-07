@@ -24,6 +24,7 @@ import numpy as np
 import kdsource.api as kds
 import scipy.spatial.transform as st
 from brightify.data_comparison import *
+from xml.etree.ElementTree import parse
 
 # ----- CONSTANTS -----
 
@@ -467,12 +468,62 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
     return metrics
 
 # ----- 4. -----
+
+def load_source(xml_file_path):
+    """
+    Returns things from a kdsource model's xml file (no fitting is done here).
+    
+    Returns
+    -------
+    Dictionary with keys:
+    `J`: double; based on the "J" field in the xml file,
+    `kernel`: str; based on the "kernel" field in the xml file; "gaussian", "epa" or "box"
+    `plist`: kdsource PList; based on the "PList" field in the xml file,
+    `geom`: kdsource Geometry; based on the "Geom" field in the xml file,
+    `scaling`: numpy array; based on the "scaling" field in the xml file,
+    `bw`: numpy array or double; based on the "BW" field in the xml file,
+    """
+    tree = parse(xml_file_path)
+    root = tree.getroot()
+    J = np.double(root.find("J").text)
+    kernel_el = root.find("kernel")
+    if kernel_el is not None:
+        kernel = kernel_el.text
+    else:
+        kernel = "g"
+    if kernel == "g":
+        kernel = "gaussian"
+    elif kernel == "e":
+        kernel = "epa"
+    elif kernel == "b":
+        kernel = "box"
+    plist = kde.PList.load(root.find("PList"))
+    geom = kds.Geometry.load(root.find("Geom"))
+    scaling = np.array(root.find("scaling").text.split(), dtype="float64")
+    bw_el = root.find("BW")
+    if bool(int(bw_el.attrib["variable"])):
+        bw = np.fromfile(bw_el.text, dtype="float32").astype("float64")
+    else:
+        bw = np.double(bw_el.text)
+    return {
+        "J": J,
+        "kernel": kernel,
+        "PList": plist,
+        "Geom": geom,
+        "scaling": scaling,
+        "BW": bw,
+    }
+
+
 def fit(mcpl_file_path, xml_file_path,
         bw_file_path = None,
+        copy_from_xml_path = None,
+        copy_fields = None,
+        pt="n",
         trasl = None,
         rot = None,
         switch_x2z = False,
-        geometry: kds.geom.Geometry | None = None,
+        geometry: kds.Geometry | None = None,
         bw = "auto",
         J = 1,
         kernel = "gaussian",
@@ -483,34 +534,49 @@ def fit(mcpl_file_path, xml_file_path,
         bw_kwargs = {},
         adjust_N = True):
     """
-    This makes a fit and saves a model xml file.
-    Neutrons only.
+    This initializes a plist, a geometry, and a source i.e. KDE model, which is then fitted, and saved.
 
     Parameters
     ---------
+    I/O:
     - mcpl_file_path: input mcpl(.gz) file path
     - xml_file_path: output model file path
-    - bw_file_path: file path for save() method (only if variable bandwidth method; default = xml path with '.bws' ending)
-    - trasl:
-    - rot:
-    - switch_x2z:
-    - geometry: A kdsource.geom.Geometry object (with the same trasl and rot as entered here), or None.
-    If None, it will be attempted to detect a suiting Geometry using up to 100k particles. 
-    Depending on the translation and rotation, the geometry detected will be better or worse.
-    - bw: bandwidth method "auto", "silv", "knn" or "mlcv"
-    - J:
-    - kernel: "gaussian", "epa" or "box"
-    - N: number of particles used at most for the fitting
+    - bw_file_path (optional): file path for save() method (required only if variable bandwidth method; default = xml path with '.bws' ending)
+    - copy_from_xml_path (optional): xml file from which to re-use values
+    - copy_fields (optional): list-like of fields to re-use.
+    Available fields: "J", "kernel", "PList", "Geom", "scaling", "BW". None means all fields.
+    
+    plist parameters:
+    - pt: particle string shorthand e.g. "n"
+    - trasl: translation. Overridden by value in copy xml "PList".
+    - rot: rotation. Overridden by value in copy xml "PList".
+    - switch_x2z: Overriden by value in copy xml "PList".
+    
+    geometry parameters:
+    - geometry: A kdsource.geom.Geometry object. Overriden by copy xml "Geom".
+    The geometry obtains the same trasl and rot that the plist has.
+    If None, it will be attempted to detect a suitable Geometry automatically. 
+    
+    source parameters (besides plist and geometry):
+    - bw: bandwidth method ("auto", "silv", "knn" or "mlcv"), or scalar value, or array of values.
+    Overridden by value in copy xml "BW".
+    - J: Overridden by value in copy xml "J".
+    - kernel: "gaussian", "epa" or "box". Overridden by value in copy xml "kernel".
+    
+    fit parameters:
+    - N: number of particles (of type "pt") used at most for the fitting (-1 means all particles)
     - skip:
     - scaling: length 8 vector (for variables ekin, x, y, z, ux, uy, uz, time)
     - importance: length 8 vector (for variables ekin, x, y, z, ux, uy, uz, time). 
     Note that importance is automatically decided when geometry is None, but that can be overridden by this parameter.
     - bw_kwargs: kwargs for optimize_bw() and bw_auto(), bw_silv(), bw_knn(), or bw_mlcv()
+    
+    save parameters (besides xml_file_path and bw_file_path):
     - adjust_N: 
 
     Returns
     -------
-    string path to xml file
+    xml_file_path, bw_file_path
     """
     standard_variable_names = ["ekin", "x", "y", "z", "ux", "uy", "uz", "time"]
 
@@ -522,37 +588,102 @@ def fit(mcpl_file_path, xml_file_path,
     else:
         bw_file_path = str(Path(xml_file_path).with_suffix(".bws").absolute())
 
-    # filter bw_kwargs so nothing crashes
-    allowed_bw_kwargs_all = {"weightfun", "maskfun"} # optimize_bw()
-    allowed_bw_kwargs_auto = {"grid", "Nmlcv", "Nbatch", "Nknn", "show", "n_splits"} # bw_auto()
-    allowed_bw_kwargs_silv = set()
-    allowed_bw_kwargs_knn = {"K_eff", "k", "batch_size"} # bw_knn()
-    allowed_bw_kwargs_mlcv = {"n_splits", "seed", "grid", "show"} # bw_mlcv()
-    bw_kwargs = {k:v for k,v in bw_kwargs.items()
-                 if k in allowed_bw_kwargs_all
-                 or (bw == "auto" and k in allowed_bw_kwargs_auto)
-                 or (bw == "silv" and k in allowed_bw_kwargs_silv)
-                 or (bw == "knn" and k in allowed_bw_kwargs_knn)
-                 or (bw == "mlcv" and k in allowed_bw_kwargs_mlcv)}
-    print("bw_kwargs that were accepted are:", str(bw_kwargs))
+    # check copy_from_xml_path and copy_fields:
+    copy_from_xml_path = str(Path(copy_from_xml_path).absolute()) if copy_from_xml_path is not None else None
+    copy_dict = {}
+    if copy_from_xml_path is not None:
+        copy_dict = load_source(copy_from_xml_path)
+        copy_dict = {k: v for k, v in copy_dict.items() if copy_fields is None or k in copy_fields}
+        print(f"Re-using values from {copy_from_xml_path} for fields: {list(copy_dict.keys())}")
 
-    # make plist, geometry, source and then fit and save model xml:
-    plist = kds.PList(str(Path(mcpl_file_path).absolute()), readformat="mcpl", pt="n", trasl=trasl, rot=rot, switch_x2z=switch_x2z, set_params=True)
+    # --- make plist, geometry, source and then fit and save model xml ---
+    # --------------------------------------------------------------------
+
+    if "PList" in copy_dict:
+        plist = copy_dict["PList"]
+    else:
+        plist = kds.PList(str(Path(mcpl_file_path).absolute()),
+        pt=pt,
+        trasl=trasl, rot=rot, # Note here we enter trasl and rot.
+        switch_x2z=switch_x2z)
+    # Update trasl and rot.
+    trasl = plist.trasl
+    rot = plist.rot
+    
+    if "Geom" in copy_dict:
+        geometry = copy_dict["Geom"]
     if geometry is None:
-        parts, ws = plist.get(N=100_000)
-        test_df = pd.DataFrame(parts, columns = standard_variable_names)
+        parts, ws = plist.get(N=100_000) # this already has trasl and rot applied.
+        test_df = pd.DataFrame(parts, columns = standard_variable_names) # this still has trasl and rot applied.
         test_df["weight"] = ws
-        auto_metrics = automatic_metrics(df=test_df, trasl=None, rot=None) # no trasl and rot entered here because the data obtained from plist.get() has them already applied
+        auto_metrics = automatic_metrics(df=test_df, trasl=None, rot=None) # trasl and rot are already applied to test_df, so we don't need to apply them again here.
         print("automatically found metrics:", str(auto_metrics))
-        geometry = kds.geom.Geometry(metrics=auto_metrics, trasl=trasl, rot=rot)
+        geometry = kds.Geometry(metrics=auto_metrics, trasl=trasl, rot=rot) # here, enter trasl and rot into the geometry.
         print("automatically generated geometry's properties:")
         print("varnames:", geometry.varnames)
         print("units:", geometry.units)
         print("volunits:", geometry.volunits)
         print("dim:", geometry.dim)
-    source = kds.KDSource(plist=plist, geom=geometry, bw=bw, J=J, kernel=kernel)
-    source.fit(N=N, skip=skip, scaling=scaling, importance=importance, bw_method=None, **bw_kwargs)
+    else:
+        # User provided geometry
+        pass
+    # Ensure trasl and rot are the same.
+    geometry.trasl = trasl # hopefully plist and geom use the exact same type/format for trasl and rot ...
+    geometry.rot = rot # ...
+
+    # Get more from the copy xml file:
+    if "BW" in copy_dict:
+        bw = copy_dict["BW"] # this value is never a str.
+    if "J" in copy_dict:
+        J = copy_dict["J"]
+    if "kernel" in copy_dict:
+        kernel = copy_dict["kernel"]
+
+    # make the model:
+    source = kds.KDSource(plist=plist, geom=geometry, bw=bw, J=J, kernel=kernel) # Unless bw is a str, source.bw_method = None.
+    # this constructs a TreeKDE at source.kde, using kernel and bw as inputs.
+    # If bw is a str, TreeKDE is set up using bw value 1.0.
+
+    if "scaling" in copy_dict:
+        scaling = copy_dict["scaling"]
+    fitting_parameters = {"N":N, "skip":skip,
+     "scaling":scaling, "importance":importance,
+     "bw_method":None} # using bw_method = None, so the bw optimization is skipped if source.bw_method is None too.
+    
+    grids = [0]
+    if not len(bw_kwargs) == 0: 
+        # filter bw_kwargs so nothing crashes.
+        allowed_bw_kwargs_all = {"weightfun", "maskfun"} # optimize_bw()
+        allowed_bw_kwargs_auto = {"grid", "Nmlcv", "Nbatch", "Nknn", "show", "n_splits"} # bw_auto()
+        allowed_bw_kwargs_silv = set()
+        allowed_bw_kwargs_knn = {"K_eff", "k", "batch_size"} # bw_knn()
+        allowed_bw_kwargs_mlcv = {"n_splits", "seed", "grid", "show"} # bw_mlcv()
+        bw_kwargs = {k:v for k,v in bw_kwargs.items()
+                    if k in allowed_bw_kwargs_all
+                    or (bw == "auto" and k in allowed_bw_kwargs_auto)
+                    or (bw == "silv" and k in allowed_bw_kwargs_silv)
+                    or (bw == "knn" and k in allowed_bw_kwargs_knn)
+                    or (bw == "mlcv" and k in allowed_bw_kwargs_mlcv)}
+        print("bw_kwargs that were accepted are:", str(bw_kwargs))
+
+        if "grid" in bw_kwargs:
+            grids = [bw_kwargs["grid"]] # length 1
+        else:
+            grids = [np.logspace(-0.1*(10*(i**0.5)+1), 0.1*(10*(i**0.5)**0.5+1), 10) for i in range(5)]
+
+    for i_attempt, g in enumerate(grids):
+        if not g == 0:
+            bw_kwargs["grid"] = g
+        try:
+            # the fit call below sets the source.scaling variable (which the constructor doesnt do)
+            source.fit(**fitting_parameters, **bw_kwargs) # does not require kernel
+        except:
+            print("FAIL attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs))
+        else:
+            print("SUCCESS attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs))
+
     source.save(xmlfilename=xml_file_path, bwfile=bw_file_path, adjust_N=adjust_N)
+
     if Path(bw_file_path).exists():
         return xml_file_path, bw_file_path
     else:
