@@ -1,14 +1,16 @@
 """Reproducible, inspectable runs around Brightify's MCPL/KDSource workflow."""
 
 import json
+import hashlib
 import math
 import os
 import tempfile
 import time
 import uuid
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
-
+import matplotlib.pyplot as plt
 from brightify import data_augmentation, data_comparison
 
 
@@ -73,6 +75,15 @@ def _file_info(path):
 
 def _timestamp():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _reference_label(path):
+    name = Path(path).name
+    for suffix in (".mcpl.gz", ".mcpl"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return name or "reference_1"
 
 
 class RunResult:
@@ -149,8 +160,11 @@ class ComparisonResult:
         normalize_01,
         metrics,
         created_at=None,
+        resample_parameters=None,
+        comparison_id=None,
     ):
         self.run_id = run_id
+        self.comparison_id = comparison_id
         self.reference_id = reference_id
         self.generated_path = Path(generated_path)
         self.reference_path = Path(reference_path)
@@ -159,10 +173,12 @@ class ComparisonResult:
         self.normalize_01 = normalize_01
         self.metrics = metrics
         self.created_at = created_at or _timestamp()
+        self.resample_parameters = dict(resample_parameters or {})
 
     def to_dict(self):
         return {
             "run_id": self.run_id,
+            "comparison_id": self.comparison_id,
             "reference_id": self.reference_id,
             "generated_path": str(self.generated_path),
             "reference_path": str(self.reference_path),
@@ -171,6 +187,7 @@ class ComparisonResult:
             "normalize_01": self.normalize_01,
             "metrics": _json_safe(self.metrics),
             "created_at": self.created_at,
+            "resample_parameters": _json_safe(self.resample_parameters),
         }
 
     @classmethod
@@ -185,11 +202,12 @@ class ComparisonResult:
             normalize_01=data["normalize_01"],
             metrics=data["metrics"],
             created_at=data.get("created_at"),
+            resample_parameters=data.get("resample_parameters"),
+            comparison_id=data.get("comparison_id"),
         )
 
     def plot(self, group, metric, columns=None, ax=None):
         """Plot one metric's per-column values and return ``(figure, axes)``."""
-        import matplotlib.pyplot as plt
 
         values = None
         group_metrics = self.metrics.get(group, {})
@@ -235,6 +253,8 @@ class Run:
 
     ``run_dir`` is dedicated to this run. Its ``run.json`` manifest is updated
     as stages finish; MCPL and XML files remain separate, normal artifacts.
+    Unless ``name`` is supplied, the run's display name is the basename of
+    ``run_dir``. The unique ``id`` remains independent of this display name.
     """
 
     def __init__(
@@ -246,13 +266,15 @@ class Run:
         run_id=None,
     ):
         self.id = run_id or uuid.uuid4().hex
-        self.name = name or self.id
         self.input_mcpl = Path(input_mcpl).expanduser().resolve()
         self.run_dir = Path(run_dir).expanduser().resolve()
+        self.name = name or self.run_dir.name or "run"
         self.model_path = self.run_dir / "model.xml"
         self.bws_path = self.run_dir / "model.bws"
+        # Deprecated compatibility alias. New code should use comparisons in run.result.
         self.generated_mcpl_path = self.run_dir / "generated.mcpl.gz"
         self.fit_parameters = dict(fit_parameters or {})
+        # Deprecated compatibility field for manifests created before on-demand resampling.
         self.resample_parameters = {}
         self.created_at = _timestamp()
         self.result = RunResult()
@@ -268,6 +290,16 @@ class Run:
     @property
     def status(self):
         return self.result.status
+
+    @property
+    def input_mcpl_path(self):
+        """The input MCPL path, with an explicit path-oriented name."""
+        return self.input_mcpl
+
+    @property
+    def latest_generated_mcpl_path(self):
+        """The latest cache file created for a comparison, if one exists."""
+        return self.result.generated_mcpl
 
     def to_dict(self):
         return {
@@ -351,6 +383,15 @@ class Run:
         self.result.sort_stages_and_timings()
         self.save()
 
+    def _model_fingerprint(self):
+        if self.result.model_path is None or not self.result.model_path.is_file():
+            return None
+        digest = hashlib.sha256()
+        with self.result.model_path.open("rb") as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def fit(self, **overrides):
         """Fit a KDSource model using ``data_augmentation.fit``."""
         if not self.input_mcpl.is_file():
@@ -378,32 +419,6 @@ class Run:
         self._finish_stage("fit", started)
         return self.result.model_path, self.result.bws_path
 
-    def resample(self, amount, rng=None, overwrite_if_exists=False):
-        """Generate an MCPL file from this run's fitted model."""
-        if self.result.model_path is None or not self.result.model_path.is_file():
-            raise RuntimeError("Fit a model successfully before resampling")
-        if self.generated_mcpl_path.exists() and not overwrite_if_exists:
-            raise FileExistsError(
-                "Generated MCPL file already exists: {}".format(self.generated_mcpl_path)
-            )
-
-        self.resample_parameters = {"amount": amount, "rng": _json_safe(rng)}
-        started = self._begin_stage("resample")
-        try:
-            data_augmentation.resample(
-                xml_file_path=str(self.result.model_path),
-                mcpl_file_path=str(self.generated_mcpl_path),
-                amount=amount,
-                rng=rng,
-                overwrite_if_exists=overwrite_if_exists,
-            )
-        except Exception as error:
-            self._finish_stage("resample", started, error)
-            raise
-        self.result.generated_mcpl = self.generated_mcpl_path
-        self._finish_stage("resample", started)
-        return self.result.generated_mcpl
-
     def compare_to(
         self,
         reference,
@@ -411,29 +426,96 @@ class Run:
         scaling_factor=1.0,
         normalize_01=True,
         verbose=False,
+        amount=None,
+        rng=42,
+        reference_run_generated=False,
+        reference_id=None,
     ):
-        """Compare generated data to another run or an MCPL file.
+        """Resample this run's fitted model and compare the sample to ``reference``.
 
-        For a reference ``Run``, its generated MCPL is preferred, falling back
-        to its input MCPL when it has not generated an output.
+        ``reference`` may be an MCPL path or another :class:`Run`. A Run
+        reference means its input MCPL by default; set
+        ``reference_run_generated=True`` to compare against that Run's latest
+        generated sample instead. This option only affects Run references.
+
+        ``reference_id`` is a short label saved with the comparison and used
+        to group results in :class:`RunsAnalysis`; it does not select the
+        reference file. For Run references it defaults to ``reference.name``;
+        for file paths it defaults to the filename without the MCPL suffix.
+
+        The data being resampled is always this Run's fitted model. A fixed
+        integer ``rng`` reuses a deterministic cached sample, while
+        ``rng=None`` creates a fresh random sample for each call.
         """
-        generated_path = self.result.generated_mcpl
-        if generated_path is None or not generated_path.is_file():
-            raise RuntimeError("Resample data successfully before comparing this run")
+        if amount is None:
+            raise TypeError("amount is required when comparing a run")
+        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+            raise ValueError("amount must be a positive integer")
+        if self.result.model_path is None or not self.result.model_path.is_file():
+            raise RuntimeError("Fit a model successfully before comparing this run")
 
         if isinstance(reference, Run):
-            reference_path = reference.result.generated_mcpl or reference.input_mcpl
-            reference_id = reference.id
+            generated_reference = (
+                reference.result.generated_mcpl
+                if reference.result.generated_mcpl is not None
+                and reference.result.generated_mcpl.is_file()
+                else None
+            )
+            reference_path = (
+                generated_reference
+                if reference_run_generated and generated_reference is not None
+                else reference.input_mcpl
+            )
+            reference_id = reference_id or reference.name
         else:
             reference_path = Path(reference).expanduser().resolve()
-            reference_id = None
+            if reference_id is None:
+                reference_id = _reference_label(reference_path)
         if not Path(reference_path).is_file():
             raise FileNotFoundError("Reference MCPL file not found: {}".format(reference_path))
 
         selected_columns = tuple(
             DEFAULT_COMPARISON_COLUMNS if columns is None else columns
         )
-        stage_name = "compare_{}".format(len(self.result.comparisons) + 1)
+        comparison_number = len(self.result.comparisons) + 1
+        stage_name = "compare_{}".format(comparison_number)
+        resample_parameters = {"amount": amount, "rng": _json_safe(rng)}
+
+        comparison_dir = self.run_dir / "comparisons"
+        comparison_dir.mkdir(parents=True, exist_ok=True)
+        reusable_rng = isinstance(rng, int) and not isinstance(rng, bool)
+        if reusable_rng:
+            key = json.dumps(
+                {
+                    "model": self._model_fingerprint(),
+                    **resample_parameters,
+                },
+                sort_keys=True,
+            )
+            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+            generated_path = comparison_dir / "resample-{}.mcpl.gz".format(digest)
+        else:
+            generated_path = comparison_dir / "resample-{}.mcpl.gz".format(
+                uuid.uuid4().hex
+            )
+
+        if not generated_path.is_file():
+            resample_stage = "resample_{}".format(comparison_number)
+            started_resample = self._begin_stage(resample_stage)
+            try:
+                data_augmentation.resample(
+                    xml_file_path=str(self.result.model_path),
+                    mcpl_file_path=str(generated_path),
+                    amount=amount,
+                    rng=rng,
+                    overwrite_if_exists=False,
+                )
+            except Exception as error:
+                self._finish_stage(resample_stage, started_resample, error)
+                raise
+            self._finish_stage(resample_stage, started_resample)
+
+        self.result.generated_mcpl = generated_path
         started = self._begin_stage(stage_name)
         try:
             columns_to_read = set(selected_columns) | {"weight"}
@@ -453,13 +535,15 @@ class Run:
             )
             comparison = ComparisonResult(
                 run_id=self.id,
-                reference_id=reference_id or str(reference_path),
+                comparison_id="compare_{}".format(comparison_number),
+                reference_id=reference_id,
                 generated_path=generated_path,
                 reference_path=reference_path,
                 columns=selected_columns,
                 scaling_factor=scaling_factor,
                 normalize_01=normalize_01,
                 metrics=metrics,
+                resample_parameters=resample_parameters,
             )
             self.result.comparisons.append(comparison.to_dict())
         except Exception as error:
@@ -478,8 +562,24 @@ class Run:
             raise IndexError("This run has no comparison at that index")
         return ComparisonResult.from_dict(data).plot(group, metric, columns=columns, ax=ax)
 
+    @classmethod
+    def analyze_runs(cls, runs):
+        """Organize saved comparison metrics without combining metric scales."""
+        return RunsAnalysis(runs)
 
-def compare_runs(run, reference, columns=None, scaling_factor=1.0, normalize_01=True, verbose=False):
+
+def compare_runs(
+    run,
+    reference,
+    columns=None,
+    scaling_factor=1.0,
+    normalize_01=True,
+    verbose=False,
+    amount=None,
+    rng=42,
+    reference_run_generated=False,
+    reference_id=None,
+):
     """Convenience function equivalent to ``run.compare_to(reference, ...)``."""
     return run.compare_to(
         reference=reference,
@@ -487,13 +587,350 @@ def compare_runs(run, reference, columns=None, scaling_factor=1.0, normalize_01=
         scaling_factor=scaling_factor,
         normalize_01=normalize_01,
         verbose=verbose,
+        amount=amount,
+        rng=rng,
+        reference_run_generated=reference_run_generated,
+        reference_id=reference_id,
     )
+
+
+class RunsAnalysis:
+    """Organize comparison metrics by reference and calculation settings."""
+
+    def __init__(self, runs):
+        runs = list(runs)
+        if not runs:
+            raise ValueError("At least one run is required for analysis")
+        if any(not run.result.comparisons for run in runs):
+            raise ValueError("Every run must have at least one saved comparison")
+
+        self.references = {}
+        for run in runs:
+            for comparison in run.result.comparisons:
+                reference_path = comparison.get("reference_path")
+                if not reference_path:
+                    raise ValueError("A saved comparison is missing reference_path")
+                reference_path = str(reference_path)
+                reference_id = comparison.get("reference_id")
+                if not reference_id or reference_id == reference_path:
+                    reference_id = _reference_label(reference_path)
+                existing = self.references.get(reference_id)
+                if existing and existing["reference_path"] != reference_path:
+                    raise ValueError(
+                        "Reference id {!r} is used for multiple paths; pass "
+                        "distinct reference_id values to compare_to()".format(
+                            reference_id
+                        )
+                    )
+
+                reference = self.references.setdefault(
+                    reference_id,
+                    {
+                        "reference_id": reference_id,
+                        "reference_path": reference_path,
+                        "metric_groups": {},
+                    },
+                )
+                normalized = bool(comparison.get("normalize_01", False))
+                scaling_factor = comparison.get("scaling_factor", 1.0)
+                metric_settings = (normalized, scaling_factor)
+                group = reference["metric_groups"].setdefault(
+                    metric_settings,
+                    {
+                        "normalize_01": normalized,
+                        "scaling_factor": scaling_factor,
+                        "comparisons": [],
+                    },
+                )
+                group["comparisons"].append(
+                    {
+                        "run_id": run.id,
+                        "run_name": run.name,
+                        "comparison_id": comparison.get("comparison_id"),
+                        "generated_path": comparison.get("generated_path"),
+                        "reference_path": reference_path,
+                        "created_at": comparison.get("created_at"),
+                        "normalize_01": bool(
+                            comparison.get("normalize_01", False)
+                        ),
+                        "scaling_factor": scaling_factor,
+                        "fit_parameters": self._flatten_parameters(
+                            run.fit_parameters, "fit"
+                        ),
+                        "resample_parameters": self._flatten_parameters(
+                            comparison.get("resample_parameters", {}),
+                            "resample",
+                        ),
+                        "metrics": comparison.get("metrics", {}),
+                    }
+                )
+
+        self.summary = {
+            "run_count": len({run.id for run in runs}),
+            "reference_count": len(self.references),
+            "references": {
+                reference_id: {
+                    "reference_id": reference["reference_id"],
+                    "reference_path": reference["reference_path"],
+                    "metric_groups": {
+                        self._metric_group_key(normalized, scaling_factor): {
+                            "normalize_01": group["normalize_01"],
+                            "scaling_factor": group["scaling_factor"],
+                            "comparison_count": len(group["comparisons"]),
+                            "metric_summary": self._summarize_metrics(
+                                group["comparisons"]
+                            ),
+                            "comparisons": list(group["comparisons"]),
+                        }
+                        for (normalized, scaling_factor), group in sorted(
+                            reference["metric_groups"].items()
+                        )
+                    },
+                }
+                for reference_id, reference in sorted(self.references.items())
+            },
+        }
+
+    @staticmethod
+    def _metric_group_key(normalize_01, scaling_factor):
+        return "normalize_01={};scaling_factor={}".format(
+            str(normalize_01).lower(),
+            scaling_factor,
+        )
+
+    @staticmethod
+    def _flatten_parameters(parameters, prefix):
+        flattened = {}
+        for name, value in parameters.items():
+            key = "{}.{}".format(prefix, name)
+            if isinstance(value, dict):
+                flattened.update(
+                    RunsAnalysis._flatten_parameters(value, key)
+                )
+            elif value is None or isinstance(value, (str, bool, int, float)):
+                flattened[key] = value
+        return flattened
+
+    @staticmethod
+    def _summarize_metrics(comparisons):
+        values = {}
+        for comparison in comparisons:
+            metrics = comparison["metrics"]
+            if not isinstance(metrics, dict):
+                continue
+            for group_name, group_metrics in metrics.items():
+                if not isinstance(group_metrics, dict):
+                    continue
+                for metric_name, metric_values in group_metrics.items():
+                    if isinstance(metric_values, dict):
+                        for column, value in metric_values.items():
+                            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                                key = "{}.{}.{}".format(
+                                    group_name, metric_name, column
+                                )
+                                values.setdefault(key, []).append(float(value))
+                    elif isinstance(metric_values, (int, float)) and not isinstance(
+                        metric_values, bool
+                    ):
+                        key = "{}.{}".format(group_name, metric_name)
+                        values.setdefault(key, []).append(float(metric_values))
+        return {
+            name: {
+                "count": len(samples),
+                "mean": sum(samples) / len(samples),
+                "min": min(samples),
+                "max": max(samples),
+            }
+            for name, samples in sorted(values.items())
+        }
+
+    def to_dict(self):
+        """Return metrics grouped by reference, normalization, and scaling factor."""
+        return _json_safe(self.summary)
+
+    def _select_reference(self, reference):
+        if reference is None:
+            if len(self.references) != 1:
+                raise ValueError(
+                    "Select a reference_id; analysis contains {} references".format(
+                        len(self.references)
+                    )
+                )
+            return next(iter(self.references))
+        if reference not in self.references:
+            raise KeyError("Unknown reference_id {!r}".format(reference))
+        return reference
+
+    def _select_comparisons(self, reference, normalize_01, scaling_factor):
+        reference_id = self._select_reference(reference)
+        groups = self.references[reference_id]["metric_groups"]
+        if normalize_01 is None:
+            normalization_modes = {key[0] for key in groups}
+            if len(normalization_modes) != 1:
+                raise ValueError(
+                    "Select normalize_01=True or False; this reference has "
+                    "comparisons with both normalization modes"
+                )
+            normalize_01 = next(iter(normalization_modes))
+
+        scaling_groups = {
+            key[1]: group
+            for key, group in groups.items()
+            if key[0] == normalize_01
+        }
+        if not scaling_groups:
+            raise ValueError(
+                "No comparisons for reference {!r} with normalize_01={!r}".format(
+                    reference_id, normalize_01
+                )
+            )
+        if scaling_factor is None:
+            if len(scaling_groups) != 1:
+                raise ValueError(
+                    "Select scaling_factor; this reference has comparisons "
+                    "with multiple scaling factors for normalize_01={!r}".format(
+                        normalize_01
+                    )
+                )
+            scaling_factor = next(iter(scaling_groups))
+        if scaling_factor not in scaling_groups:
+            raise ValueError(
+                "No comparisons for reference {!r} with normalize_01={!r} "
+                "and scaling_factor={!r}".format(
+                    reference_id, normalize_01, scaling_factor
+                )
+            )
+        return reference_id, scaling_groups[scaling_factor]["comparisons"]
+
+    @staticmethod
+    def _metric_values(comparison, group, metric, column):
+        metric_values = comparison["metrics"].get(group, {}).get(metric)
+        if isinstance(metric_values, dict):
+            if column is None:
+                if len(metric_values) != 1:
+                    raise ValueError(
+                        "Specify column for metric {!r}; it has {} values".format(
+                            metric, len(metric_values)
+                        )
+                    )
+                return next(iter(metric_values.values()))
+            if column not in metric_values:
+                raise KeyError("Unknown metric column {!r}".format(column))
+            return metric_values[column]
+        if metric_values is None:
+            raise KeyError("Metric {!r} is not present in this comparison".format(metric))
+        return metric_values
+
+    def plot_metrics(
+        self,
+        metric,
+        group="univariate",
+        column=None,
+        reference=None,
+        normalize_01=None,
+        scaling_factor=None,
+        ax=None,
+    ):
+        """Plot one metric without mixing normalization or scaling settings."""
+        reference_id, comparisons = self._select_comparisons(
+            reference, normalize_01, scaling_factor
+        )
+        selected_normalization = comparisons[0]["normalize_01"]
+        labels, values = [], []
+        for comparison in comparisons:
+            value = self._metric_values(comparison, group, metric, column)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                label = comparison["run_name"]
+                if comparison["comparison_id"]:
+                    label = "{} ({})".format(label, comparison["comparison_id"])
+                labels.append(label)
+                values.append(float(value))
+        if not values:
+            raise ValueError("Metric {!r} has no numeric values to plot".format(metric))
+        if ax is None:
+            figure, ax = plt.subplots()
+        else:
+            figure = ax.figure
+        ax.bar(labels, values)
+        ax.set_ylabel(metric)
+        ax.set_title(
+            "{}{} (scaling_factor={}) vs {}".format(
+                metric,
+                " (normalized)" if selected_normalization else " (not normalized)",
+                comparisons[0]["scaling_factor"],
+                reference_id,
+            )
+        )
+        figure.tight_layout()
+        return figure, ax
+
+    def plot_parameter(
+        self,
+        parameters,
+        metric,
+        group="univariate",
+        column=None,
+        reference=None,
+        normalize_01=None,
+        scaling_factor=None,
+        ax=None,
+    ):
+        """Plot metric values for every observed combination of parameters.
+
+        Parameter names use their analysis prefixes, for example
+        ``"fit.bandwidth"`` or ``"resample.amount"``. Normalization and
+        scaling-factor settings are selected independently.
+        """
+        parameter_names = [parameters] if isinstance(parameters, str) else list(parameters)
+        if not parameter_names:
+            raise ValueError("At least one parameter is required")
+        reference_id, comparisons = self._select_comparisons(
+            reference, normalize_01, scaling_factor
+        )
+        labels, values = [], []
+        for comparison in comparisons:
+            all_parameters = dict(comparison["fit_parameters"])
+            all_parameters.update(comparison["resample_parameters"])
+            if any(name not in all_parameters for name in parameter_names):
+                continue
+            value = self._metric_values(comparison, group, metric, column)
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                continue
+            combination = ", ".join(
+                "{}={}".format(name, all_parameters[name])
+                for name in parameter_names
+            )
+            labels.append("{} ({})".format(combination, comparison["run_name"]))
+            values.append(float(value))
+        if not values:
+            raise ValueError(
+                "No comparisons contain all selected parameters and a numeric metric"
+            )
+        if ax is None:
+            figure, ax = plt.subplots()
+        else:
+            figure = ax.figure
+        ax.bar(labels, values)
+        ax.set_xlabel(", ".join(parameter_names))
+        ax.set_ylabel(metric)
+        ax.set_title(
+            "{} by parameter combination (normalize_01={}, scaling_factor={}) "
+            "vs {}".format(
+                metric,
+                comparisons[0]["normalize_01"],
+                comparisons[0]["scaling_factor"],
+                reference_id,
+            )
+        )
+        figure.tight_layout()
+        return figure, ax
 
 
 __all__ = [
     "ComparisonResult",
     "DEFAULT_COMPARISON_COLUMNS",
     "Run",
+    "RunsAnalysis",
     "RunResult",
     "compare_runs",
 ]
