@@ -1,8 +1,4 @@
 # %%
-
-import matplotlib.pyplot as plt
-from scipy.signal import savgol_filter
-
 import ast
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -10,7 +6,8 @@ import hashlib
 import math
 import re
 import sys
-
+import matplotlib.pyplot as plt
+from scipy.signal import savgol_filter
 import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
@@ -1604,66 +1601,192 @@ def evaluate_pivots_against_reference(
 # OTHER
 # -----
 
-def smooth_elbow(x_array, y_array, plot=False):
+def smooth_elbow(
+    x_array,
+    y_array,
+    plot: bool = False,
+    window_length: int = 5,
+    polyorder: int = 2,
+    min_rel_drop: float = 1e-4,
+    warn: bool = True,
+) -> float:
+    """Calculate a sensible elbow x position for a curve y(x), warning if confidence is low.
+
+    Parameters
+    ----------
+    x_array, y_array : array-like
+        1D sequences of pivot/sweep x values and metric y values (normalized or raw).
+    plot : bool, default False
+        If True, plot raw points, smoothed curve, chord baseline, and elbow gap.
+    window_length : int, default 5
+        Desired Savitzky-Golay filter window; automatically adjusted for short arrays.
+    polyorder : int, default 2
+        Polynomial order for Savitzky-Golay smoothing; adjusted if needed.
+    min_rel_drop : float, default 1e-4
+        Minimum relative total y change required before treating y(x) as having a clear trend.
+    warn : bool, default True
+        If True, print diagnostic warnings/hints to stderr when the returned x is weak or unusual.
     """
-    Calculate x position of elbow of a falling curve y(x). That is where it has its maximum bend.
-    It first smoothes the curve.
-    """
-    
-    # Smooth the data
-    smoothed_y = savgol_filter(y_array, window_length=5, polyorder=2)
 
-    # Normalize coordinates to find the elbow mathematically
-    x_norm = (x_array - x_array[0]) / (x_array[-1] - x_array[0])
-    y_norm = (smoothed_y - smoothed_y[0]) / (smoothed_y[-1] - smoothed_y[0])
+    def _emit_warning(reason: str, hint: str) -> None:
+        if warn:
+            print(f"[Elbow Warning] {reason}\n  Hint: {hint}", file=sys.stderr)
 
-    line_vec = np.array([x_norm[-1] - x_norm[0], y_norm[-1] - y_norm[0]])
-    line_vec = line_vec / np.linalg.norm(line_vec)
+    x = np.asarray(x_array, dtype=np.float64).ravel()
+    y = np.asarray(y_array, dtype=np.float64).ravel()
 
-    vecs = np.column_stack((x_norm - x_norm[0], y_norm - y_norm[0]))
-    scalar_projections = np.dot(vecs, line_vec)
-    projections = np.outer(scalar_projections, line_vec)
-    perpendicular_vecs = vecs - projections
-    distances = np.linalg.norm(perpendicular_vecs, axis=1)
+    if x.size != y.size or x.size == 0:
+        raise ValueError("x_array and y_array must be non-empty and have the same length.")
 
-    elbow_idx = np.argmax(distances)
-    optimal_x = x_array[elbow_idx]
-    optimal_y = smoothed_y[elbow_idx]
+    valid = np.isfinite(x) & np.isfinite(y)
+    if not np.any(valid):
+        raise ValueError("x_array and y_array contain no finite values.")
+
+    n_dropped = int(x.size - np.sum(valid))
+    if n_dropped > 0:
+        _emit_warning(
+            f"Dropped {n_dropped} non-finite (NaN/inf) point(s) before computing the elbow.",
+            "Check upstream metric values or pivot inputs if missing values were unexpected.",
+        )
+
+    x = x[valid]
+    y = y[valid]
+
+    order = np.argsort(x, kind="mergesort")
+    x = x[order]
+    y = y[order]
+
+    n_pts = x.size
+    if n_pts == 1:
+        optimal_x = float(x[0])
+        _emit_warning(
+            f"Only 1 valid point exists; returning x={optimal_x:g}.",
+            "Provide more pivot/sweep points if you need a true curvature elbow.",
+        )
+        if plot:
+            plt.figure(figsize=(10, 6))
+            plt.plot(x, y, "ro", markersize=9, label=f"Single Point X: {optimal_x:g}")
+            plt.xlabel("X")
+            plt.ylabel("Y")
+            plt.title("Elbow Method (Single Point)")
+            plt.legend()
+            plt.grid(True, linestyle=":", alpha=0.6)
+            plt.show()
+        return optimal_x
+
+    if n_pts < 5:
+        _emit_warning(
+            f"Only {n_pts} valid points available; smoothing and elbow localization are coarse.",
+            "More pivot points along the sweep generally give a cleaner elbow estimate.",
+        )
+
+    if n_pts >= 3:
+        win = min(int(window_length), n_pts if n_pts % 2 == 1 else n_pts - 1)
+        win = max(3, win)
+        if win % 2 == 0:
+            win = max(3, win - 1)
+        if win > n_pts:
+            win = n_pts if n_pts % 2 == 1 else n_pts - 1
+        if win >= 3:
+            poly = min(int(polyorder), win - 1)
+            smoothed_y = savgol_filter(y, window_length=win, polyorder=poly)
+        else:
+            smoothed_y = y.copy()
+    else:
+        smoothed_y = y.copy()
+
+    x_span = float(x[-1] - x[0])
+    y_span = float(smoothed_y[-1] - smoothed_y[0])
+    y_scale = max(float(np.max(np.abs(smoothed_y))), 1e-12)
+
+    distances = np.zeros(n_pts, dtype=np.float64)
+    P0 = np.array([x[0], smoothed_y[0]], dtype=np.float64)
+    P1 = np.array([x[-1], smoothed_y[-1]], dtype=np.float64)
+
+    if x_span <= 0.0:
+        elbow_idx = 0
+        optimal_x = float(x[0])
+        optimal_y = float(smoothed_y[0])
+        P_proj = P0.copy()
+        _emit_warning(
+            f"All x values are identical ({optimal_x:g}); returning that single x.",
+            "Pass distinct x values across pivots to evaluate how y changes with x.",
+        )
+    elif abs(y_span) <= min_rel_drop * y_scale:
+        elbow_idx = int(np.argmin(np.abs(x - 0.5 * (x[0] + x[-1]))))
+        optimal_x = float(0.5 * (x[0] + x[-1]))
+        optimal_y = float(np.interp(optimal_x, x, smoothed_y))
+        P_proj = np.array([optimal_x, optimal_y], dtype=np.float64)
+        _emit_warning(
+            f"y(x) is nearly flat across x; returning midpoint x={optimal_x:g} as a neutral fallback.",
+            "Inspect raw metric values or widen the pivot range if you expected a stronger drop.",
+        )
+    else:
+        x_norm = (x - x[0]) / x_span
+        y_norm = (smoothed_y - smoothed_y[0]) / y_span
+
+        line_vec = np.array([x_norm[-1] - x_norm[0], y_norm[-1] - y_norm[0]], dtype=np.float64)
+        line_norm = float(np.linalg.norm(line_vec))
+        line_unit = line_vec / line_norm
+        vecs = np.column_stack((x_norm - x_norm[0], y_norm - y_norm[0]))
+        scalar_proj = vecs @ line_unit
+        perp_vecs = vecs - np.outer(scalar_proj, line_unit)
+        distances = np.linalg.norm(perp_vecs, axis=1)
+
+        if n_pts >= 3:
+            elbow_idx = int(np.argmax(distances[1:-1])) + 1
+        else:
+            elbow_idx = int(np.argmax(distances))
+
+        optimal_x = float(x[elbow_idx])
+        optimal_y = float(smoothed_y[elbow_idx])
+
+        P_elbow = np.array([optimal_x, optimal_y], dtype=np.float64)
+        chord_vec = P1 - P0
+        chord_len = float(np.linalg.norm(chord_vec))
+        chord_unit = chord_vec / chord_len
+        proj_length = float(np.dot(P_elbow - P0, chord_unit))
+        P_proj = P0 + proj_length * chord_unit
+
+        max_d = float(distances[elbow_idx])
+        # Check whether y sits below the chord line on a falling curve (concave-downward sag).
+        y_chord_at_x = float(np.interp(optimal_x, [x[0], x[-1]], [smoothed_y[0], smoothed_y[-1]]))
+        if y_span < 0.0 and optimal_y < y_chord_at_x - 1e-9 * y_scale:
+            _emit_warning(
+                f"Curve sags below the baseline at x={optimal_x:g} (opposite concavity to a standard leveling-off elbow).",
+                "Treat this point as maximum curvature rather than a classic diminishing-drop elbow.",
+            )
+        elif max_d < 0.03:
+            _emit_warning(
+                f"Weak bend detected (max normalized chord distance={max_d:.4f}) at x={optimal_x:g}.",
+                "The curve is close to a straight line; verify visually with plot=True before relying on this cutoff.",
+            )
+
+        if elbow_idx == 0 or elbow_idx == n_pts - 1:
+            _emit_warning(
+                f"Elbow landed at boundary x={optimal_x:g}.",
+                "Consider extending the pivot x range if the bend occurs outside current bounds.",
+            )
 
     if plot:
-        # Calculate the projection point on the baseline in original coordinates (for drawing)
-        P0 = np.array([x_array[0], smoothed_y[0]])          # Start point
-        P1 = np.array([x_array[-1], smoothed_y[-1]])        # End point
-        P_elbow = np.array([x_array[elbow_idx], smoothed_y[elbow_idx]]) # Elbow point
-
-        chord_vec = P1 - P0
-        chord_unit = chord_vec / np.linalg.norm(chord_vec)
-        elbow_vec = P_elbow - P0
-        proj_length = np.dot(elbow_vec, chord_unit)
-        P_proj = P0 + proj_length * chord_unit  # Closest point on the baseline to the elbow
-
-        # Plotting everything
+        P_elbow = np.array([optimal_x, optimal_y], dtype=np.float64)
         plt.figure(figsize=(10, 6))
-
-        # Plot raw and smoothed curves
-        plt.plot(x_array, y_array, 'o', color='gray', alpha=0.5, label='Raw Y (Noisy)')
-        plt.plot(x_array, smoothed_y, 'b-', linewidth=2, label='Smoothed Trendline')
-
-        # Draw the baseline straight line (chord) from start to end
-        plt.plot([P0[0], P1[0]], [P0[1], P1[1]], 'k--', label='Baseline (Chord Line)', alpha=0.7)
-
-        # Draw the perpendicular distance line from the elbow to the baseline
-        plt.plot([P_elbow[0], P_proj[0]], [P_elbow[1], P_proj[1]], 'r-', linewidth=2.5, label='Max Distance (Elbow Gap)')
-
-        # Highlight the exact elbow point
-        plt.plot(optimal_x, optimal_y, 'ro', markersize=9, label=f'Optimal X: {optimal_x}')
-
-        # Labels and formatting
+        plt.plot(x, y, "o", color="gray", alpha=0.55, label="Raw Y")
+        plt.plot(x, smoothed_y, "b-", linewidth=2, label="Smoothed Trendline")
+        plt.plot([P0[0], P1[0]], [P0[1], P1[1]], "k--", alpha=0.7, label="Baseline (Chord Line)")
+        plt.plot(
+            [P_elbow[0], P_proj[0]],
+            [P_elbow[1], P_proj[1]],
+            "r-",
+            linewidth=2.5,
+            label=f"Elbow Gap (max d={distances[elbow_idx]:.3f})",
+        )
+        plt.plot(optimal_x, optimal_y, "ro", markersize=9, label=f"Returned X: {optimal_x:g}")
         plt.xlabel("X")
         plt.ylabel("Y")
-        plt.title("Visualizing the Elbow Method & Maximum Perpendicular Distance")
-        plt.legend(loc='upper right')
-        plt.grid(True, linestyle=':', alpha=0.6)
+        plt.title("Elbow Method & Maximum Perpendicular Distance")
+        plt.legend(loc="best")
+        plt.grid(True, linestyle=":", alpha=0.6)
         plt.show()
 
     return optimal_x
