@@ -1434,17 +1434,16 @@ def evaluate_all_metrics(
 
 def combine_super_outputs(
     super_outputs: Sequence[dict[str, MetricResult]],
-    df_indices: Sequence[int] | None = None,
     verbose: bool = False,
-) -> tuple[dict[str, dict[MetricKey, np.ndarray]], np.ndarray]:
-    """Combine multiple evaluate_all_metrics outputs into pair-aligned arrays and a pair-index array.
+) -> dict[str, dict[MetricKey, np.ndarray]]:
+    """Combine multiple evaluate_all_metrics outputs into pair-aligned arrays.
 
     For each metric and column combination key, returns a 1D float64 array where element ``i``
-    corresponds to dataframe pair ``pair_idx_array[i]``.
+    corresponds to ``super_outputs[i]``.
     """
     allowed_hint = (
-        "non-empty sequence of evaluate_all_metrics outputs (dict[str, dict[tuple[str, ...], float]]) "
-        "and optional matching sequence of integer dataframe-pair indices."
+        "non-empty sequence of evaluate_all_metrics outputs "
+        "(dict[str, dict[tuple[str, ...], float]])."
     )
     try:
         if (
@@ -1455,20 +1454,6 @@ def combine_super_outputs(
             raise ValueError("super_outputs must be a non-empty sequence of metric result dicts.")
 
         n_pairs = len(super_outputs)
-        if df_indices is None:
-            pair_idx_arr = np.arange(n_pairs, dtype=np.int64)
-        else:
-            if isinstance(df_indices, (str, bytes)) or not isinstance(df_indices, Iterable):
-                raise ValueError("df_indices must be an iterable of integers when provided.")
-            pair_idx_list = list(df_indices)
-            if len(pair_idx_list) != n_pairs:
-                raise ValueError(
-                    f"df_indices length ({len(pair_idx_list)}) must match super_outputs length ({n_pairs})."
-                )
-            for idx in pair_idx_list:
-                if isinstance(idx, bool) or not isinstance(idx, (int, np.integer)):
-                    raise ValueError(f"Each dataframe index must be an integer, got {idx!r}.")
-            pair_idx_arr = np.asarray(pair_idx_list, dtype=np.int64)
 
         metric_names: list[str] = []
         seen_metrics: set[str] = set()
@@ -1505,14 +1490,16 @@ def combine_super_outputs(
                         values[i] = float(raw_val) if raw_val is not None else np.nan
                 interlaced[m_name][combo] = values
 
-        return interlaced, pair_idx_arr
+        return interlaced
     except Exception as exc:
+        _report_bad_input(verbose, str(exc), allowed_hint)
+        raise
         _report_bad_input(verbose, str(exc), allowed_hint)
         raise
 
 
 def evaluate_pivots_against_reference(
-    pivot_dfs: Sequence[pd.DataFrame],
+    pivot_dfs: Iterable[pd.DataFrame],
     reference_df: pd.DataFrame,
     columns: ColumnsInput = DEFAULT_COLUMNS,
     metrics: Iterable[str] | None = None,
@@ -1520,24 +1507,24 @@ def evaluate_pivots_against_reference(
     scaling_factor: float = 1.0,
     normalize_01: bool = False,
     verbose: bool = False,
-) -> tuple[dict[str, dict[MetricKey, np.ndarray]], np.ndarray]:
+) -> dict[str, dict[MetricKey, np.ndarray]]:
     """Evaluate metrics for multiple pivot DataFrames against a single reference DataFrame.
 
-    Returns ``(interlaced_metrics, pivot_indices)`` where ``interlaced_metrics[metric][combo][i]``
-    is the score for ``pivot_dfs[i]`` compared against ``reference_df`` using a consistent
-    reference-anchored scale across all pivots and combinations.
+    Returns ``interlaced_metrics`` where ``interlaced_metrics[metric][combo][i]``
+    is the score for the ``i``-th pivot DataFrame compared against ``reference_df``
+    using a consistent reference-anchored scale across all pivots and combinations.
     """
     allowed_hint = (
-        "non-empty sequence of non-empty DataFrames for pivot_dfs, a non-empty DataFrame for "
+        "non-empty iterable of non-empty DataFrames for pivot_dfs, a non-empty DataFrame for "
         "reference_df, valid columns/formulas, and optional subset of metric names."
     )
     try:
-        if (
-            not isinstance(pivot_dfs, Sequence)
-            or isinstance(pivot_dfs, (str, bytes))
-            or len(pivot_dfs) == 0
-        ):
-            raise ValueError("pivot_dfs must be a non-empty sequence of DataFrames.")
+        if isinstance(pivot_dfs, (str, bytes)) or not isinstance(pivot_dfs, Iterable):
+            raise ValueError("pivot_dfs must be a non-empty iterable of DataFrames.")
+
+        pivots = tuple(pivot_dfs)
+        if len(pivots) == 0:
+            raise ValueError("pivot_dfs must be a non-empty iterable of DataFrames.")
 
         combos = _normalize_combinations(columns, verbose=verbose)
         allowed_metrics = sorted(ALL_METRICS.keys())
@@ -1548,7 +1535,7 @@ def evaluate_pivots_against_reference(
             if name not in ALL_METRICS:
                 raise ValueError(f"Unknown metric {name!r}.")
 
-        anchor_df = reference_df if pivot_as_q else pivot_dfs[0]
+        anchor_df = reference_df if pivot_as_q else pivots[0]
         shared_cache = _SharedRefPivotCache(
             df_p=anchor_df,
             df_q=reference_df,
@@ -1572,7 +1559,7 @@ def evaluate_pivots_against_reference(
                     shared_cache._ref_scaler_nd(combo, cap_val)
 
         per_pivot_outputs: list[dict[str, MetricResult]] = []
-        for piv_df in pivot_dfs:
+        for piv_df in pivots:
             view_cache = shared_cache.for_pivot(piv_df)
             view_cache.preload_combinations(combos)
             piv_res: dict[str, MetricResult] = {}
@@ -1588,11 +1575,11 @@ def evaluate_pivots_against_reference(
                 )
             per_pivot_outputs.append(piv_res)
 
-        pivot_indices = np.arange(len(pivot_dfs), dtype=np.int64)
+        pivot_indices = np.arange(len(pivots), dtype=np.int64)
         interlaced, _ = combine_super_outputs(
-            per_pivot_outputs, df_indices=pivot_indices, verbose=verbose
+            per_pivot_outputs, verbose=verbose
         )
-        return interlaced, pivot_indices
+        return interlaced
     except Exception as exc:
         _report_bad_input(verbose, str(exc), allowed_hint)
         raise
