@@ -3,6 +3,7 @@ import ast
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 import hashlib
+from itertools import chain
 import math
 import re
 import sys
@@ -61,6 +62,12 @@ def _report_bad_input(verbose: bool, message: str, allowed_hint: str) -> None:
 def _safe_div(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     with np.errstate(divide="ignore", invalid="ignore"):
         out = np.true_divide(a, b)
+    return np.where(np.isfinite(out), out, np.nan)
+
+
+def _safe_floordiv(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = np.floor_divide(a, b)
     return np.where(np.isfinite(out), out, np.nan)
 
 
@@ -124,7 +131,7 @@ _ALLOWED_BINOPS: dict[type[ast.operator], Callable[[np.ndarray, np.ndarray], np.
     ast.Sub: np.subtract,
     ast.Mult: np.multiply,
     ast.Div: _safe_div,
-    ast.FloorDiv: _safe_div,
+    ast.FloorDiv: _safe_floordiv,
     ast.Pow: _safe_pow,
     ast.Mod: np.mod,
 }
@@ -536,13 +543,13 @@ class _EvalCache:
         rng = _col_rng(DEFAULT_RANDOM_STATE, col)
 
         if len(p_v) > n:
-            idx_p = rng.choice(len(p_v), size=n, replace=False, p=_normalize_weights(wp_v))
+            idx_p = rng.choice(len(p_v), size=n, replace=False)
             p_out, wp_out = p_v[idx_p], wp_v[idx_p]
         else:
             p_out, wp_out = p_v, wp_v
 
         if len(q_v) > n:
-            idx_q = rng.choice(len(q_v), size=n, replace=False, p=_normalize_weights(wq_v))
+            idx_q = rng.choice(len(q_v), size=n, replace=False)
             q_out, wq_out = q_v[idx_q], wq_v[idx_q]
         else:
             q_out, wq_out = q_v, wq_v
@@ -563,23 +570,20 @@ class _EvalCache:
         wp_all, wq_all = self._weights()
         n_p_total = len(self.df_p)
         n_q_total = len(self.df_q)
-        n = min(n_p_total, n_q_total, cap)
         rng = _combo_rng(DEFAULT_RANDOM_STATE, combo)
 
-        w_p_norm = _normalize_weights(wp_all)
-        w_q_norm = _normalize_weights(wq_all)
-        has_pos_p = bool(np.any(np.isfinite(wp_all) & (wp_all > 0.0)))
-        has_pos_q = bool(np.any(np.isfinite(wq_all) & (wq_all > 0.0)))
-
+        valid_weight_p = np.flatnonzero(np.isfinite(wp_all) & (wp_all > 0.0))
+        valid_weight_q = np.flatnonzero(np.isfinite(wq_all) & (wq_all > 0.0))
+        n = min(len(valid_weight_p), len(valid_weight_q), cap)
         cand_p = (
-            rng.choice(n_p_total, size=n, replace=False, p=w_p_norm)
-            if (n_p_total > n and has_pos_p)
-            else np.arange(n, dtype=np.intp)
+            rng.choice(valid_weight_p, size=n, replace=False)
+            if len(valid_weight_p) > n
+            else valid_weight_p
         )
         cand_q = (
-            rng.choice(n_q_total, size=n, replace=False, p=w_q_norm)
-            if (n_q_total > n and has_pos_q)
-            else np.arange(n, dtype=np.intp)
+            rng.choice(valid_weight_q, size=n, replace=False)
+            if len(valid_weight_q) > n
+            else valid_weight_q
         )
 
         p_sampled_cols: list[np.ndarray] = []
@@ -719,14 +723,13 @@ class _SharedRefPivotCache(_BatchEvalCache):
             return cached
         assert self.ref_w is not None and self.ref_base_env is not None
         n_ref = len(self.ref_df)
-        n = min(n_ref, cap)
         rng = _combo_rng(DEFAULT_RANDOM_STATE, combo)
-        w_norm = _normalize_weights(self.ref_w)
-        has_pos = bool(np.any(np.isfinite(self.ref_w) & (self.ref_w > 0.0)))
+        valid_weight_rows = np.flatnonzero(np.isfinite(self.ref_w) & (self.ref_w > 0.0))
+        n = min(len(valid_weight_rows), cap)
         cand = (
-            rng.choice(n_ref, size=n, replace=False, p=w_norm)
-            if (n_ref > n and has_pos)
-            else np.arange(n, dtype=np.intp)
+            rng.choice(valid_weight_rows, size=n, replace=False)
+            if len(valid_weight_rows) > n
+            else valid_weight_rows
         )
         cols = []
         for token in combo:
@@ -1506,11 +1509,16 @@ def evaluate_pivots_against_reference(
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> dict[str, dict[MetricKey, np.ndarray]]:
-    """Evaluate metrics for multiple pivot DataFrames against a single reference DataFrame.
+    """Evaluate ordered pivot DataFrames against one reference DataFrame.
 
     Returns ``interlaced_metrics`` where ``interlaced_metrics[metric][combo][i]``
     is the score for the ``i``-th pivot DataFrame compared against ``reference_df``
     using a consistent reference-anchored scale across all pivots and combinations.
+    Pivots are consumed one at a time. Reference data supplies shared
+    multivariate scalers and non-constant 1D bounds; constant reference
+    columns fall back to bounds computed from each reference/pivot pair.
+    ``pivot_as_q`` controls whether each comparison is reference-versus-pivot
+    or pivot-versus-reference, so directional metrics can differ by setting.
     """
     allowed_hint = (
         "non-empty iterable of non-empty DataFrames for pivot_dfs, a non-empty DataFrame for "
@@ -1520,9 +1528,13 @@ def evaluate_pivots_against_reference(
         if isinstance(pivot_dfs, (str, bytes)) or not isinstance(pivot_dfs, Iterable):
             raise ValueError("pivot_dfs must be a non-empty iterable of DataFrames.")
 
-        pivots = tuple(pivot_dfs)
-        if len(pivots) == 0:
+        pivot_iter = iter(pivot_dfs)
+        try:
+            first_pivot = next(pivot_iter)
+        except StopIteration:
             raise ValueError("pivot_dfs must be a non-empty iterable of DataFrames.")
+        pivot_iter = chain((first_pivot,), pivot_iter)
+        del first_pivot
 
         combos = _normalize_combinations(columns, verbose=verbose)
         allowed_metrics = sorted(ALL_METRICS.keys())
@@ -1533,9 +1545,8 @@ def evaluate_pivots_against_reference(
             if name not in ALL_METRICS:
                 raise ValueError(f"Unknown metric {name!r}.")
 
-        anchor_df = reference_df if pivot_as_q else pivots[0]
         shared_cache = _SharedRefPivotCache(
-            df_p=anchor_df,
+            df_p=reference_df,
             df_q=reference_df,
             verbose=verbose,
             ref_df=reference_df,
@@ -1557,7 +1568,7 @@ def evaluate_pivots_against_reference(
                     shared_cache._ref_scaler_nd(combo, cap_val)
 
         per_pivot_outputs: list[dict[str, MetricResult]] = []
-        for piv_df in pivots:
+        for piv_df in pivot_iter:
             view_cache = shared_cache.for_pivot(piv_df)
             view_cache.preload_combinations(combos)
             piv_res: dict[str, MetricResult] = {}
@@ -1820,69 +1831,5 @@ def smooth_elbow(
 #     return pd.DataFrame(data)
 
 
-# def run_smoke_test() -> None:
-    df_ref = _make_sample_df(n_rows=400, seed=10, x_shift=0.0, ekin_scale=1.0)
-    # Pivot 0: close to reference; Pivot 1: larger shift on x and ekin
-    df_pivot_0 = _make_sample_df(n_rows=350, seed=20, x_shift=0.15, ekin_scale=1.05)
-    df_pivot_1 = _make_sample_df(n_rows=380, seed=30, x_shift=1.80, ekin_scale=2.20)
-
-    combos = [
-        ["ekin"],
-        ["sqrt(ekin)"],
-        ["x*z"],          # resolves to existing direct column "x*z"
-        ["ux**2 + uy**2"],  # evaluated dynamically as a safe formula
-        ["x", "z"],
-    ]
-
-    out_raw = evaluate_pivots_against_reference(
-        pivot_dfs=(df for df in (df_pivot_0, df_pivot_1)),
-        reference_df=df_ref,
-        columns=combos,
-        scaling_factor=0.5,
-        normalize_01=False,
-        verbose=True,
-    )
-
-    out_norm = evaluate_pivots_against_reference(
-        pivot_dfs=(df for df in (df_pivot_0, df_pivot_1)),
-        reference_df=df_ref,
-        columns=combos,
-        scaling_factor=0.5,
-        normalize_01=True,
-        verbose=True,
-    )
-
-    # Reproducibility check across repeated calls
-    out_norm_repeat = evaluate_pivots_against_reference(
-        pivot_dfs=(df for df in (df_pivot_0, df_pivot_1)),
-        reference_df=df_ref,
-        columns=combos,
-        scaling_factor=0.5,
-        normalize_01=True,
-        verbose=False,
-    )
-
-    for metric_name, combo_map in out_norm.items():
-        for combo, arr in combo_map.items():
-            assert isinstance(arr, np.ndarray) and arr.shape == (2,)
-            assert np.all(np.isfinite(arr))
-            assert np.all((arr >= 0.0) & (arr <= 1.0)), f"{metric_name} {combo} out of [0, 1]: {arr}"
-            assert np.allclose(arr, out_norm_repeat[metric_name][combo], atol=1e-12)
-
-    # Pivot 1 has a larger shift than Pivot 0 on ("x", "z") and ("ekin",)
-    for metric_name in ("wasserstein_distance", "energy_distance", "mmd_squared", "c2st"):
-        raw_xz = out_raw[metric_name][("x", "z")]
-        norm_xz = out_norm[metric_name][("x", "z")]
-        assert raw_xz[1] > raw_xz[0], f"Expected raw {metric_name} pivot 1 > pivot 0: {raw_xz}"
-        assert norm_xz[1] > norm_xz[0], f"Expected norm {metric_name} pivot 1 > pivot 0: {norm_xz}"
-
-    for combo in [("ekin",), ("sqrt(ekin)",), ("x*z",), ("ux**2 + uy**2",), ("x", "z")]:
-        w_raw = out_raw["wasserstein_distance"][combo]
-        w_01 = out_norm["wasserstein_distance"][combo]
-        print(f"combo={combo} | W1 raw={np.round(w_raw, 4)} | W1 norm01={np.round(w_01, 4)}")
-
-    print("Smoke test passed.")
-
 #%%
-# run_smoke_test()
 # %%

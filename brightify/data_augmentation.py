@@ -19,6 +19,7 @@ import os
 import multiprocessing
 from pathlib import Path
 import tempfile
+from queue import Empty
 import mcpl
 import pandas as pd
 import numpy as np
@@ -104,16 +105,16 @@ def process_func(func, **kwargs):
         if log:
             msg += f"\n'func' log:\n{log}"
         raise RuntimeError(msg)
-    if not queue.empty():
-        status, result = queue.get()
-        if status == "SUCCESS":
-            return result
-        else:
-            msg = f"Error: {result}"
-            if log:
-                msg += f"\n'func' log:\n{log}"
-            raise Exception(msg)
-    raise RuntimeError("Unknown failure.")
+    try:
+        status, result = queue.get(timeout=5)
+    except Empty as exc:
+        raise RuntimeError("Worker exited without returning a result.") from exc
+    if status == "SUCCESS":
+        return result
+    msg = f"Error: {result}"
+    if log:
+        msg += f"\n'func' log:\n{log}"
+    raise RuntimeError(msg)
 
 def _worker_func(queue, log_file_name, func, **kwargs):
     """Helper for process_func().
@@ -251,7 +252,11 @@ def read_df_from_mcpl(mcpl_file_path, n: int =-1, columns: set = {"ekin","pdgcod
     Read up to n particles from the mcpl file into a pandas dataframe. n==-1 means read all.
     Only the specified columns are read.
     """
+    if isinstance(n, bool) or not isinstance(n, int) or n < -1:
+        raise ValueError("n must be -1 or a non-negative integer.")
     columns = sorted(columns, key=lambda col: DEFAULT_COLUMNS_ORDER.index(col))
+    if n == 0:
+        return pd.DataFrame(columns=columns)
     blocklength = 100000
     gen_file = mcpl.MCPLFile(str(Path(mcpl_file_path).absolute()), blocklength=blocklength)
     datas = []
@@ -276,6 +281,8 @@ def read_df_from_mcpl(mcpl_file_path, n: int =-1, columns: set = {"ekin","pdgcod
         datas.append(data)
         if n != -1 and (i + 1) * blocklength >= n:
             break
+    if not datas:
+        return pd.DataFrame(columns=columns)
     data = pd.concat(datas, ignore_index=True)
     if n != -1 and len(data) > n:
         data = data[:n]
@@ -712,7 +719,8 @@ def fit(mcpl_file_path, xml_file_path,
      "scaling":scaling, "importance":importance,
      "bw_method":None} # using bw_method = None, so the bw optimization is skipped if source.bw_method is None too.
     
-    grids = [0]
+    no_grid = object()
+    grids = [no_grid]
     if not len(bw_kwargs) == 0: 
         # filter bw_kwargs so nothing crashes.
         allowed_bw_kwargs_all = {"weightfun", "maskfun"} # optimize_bw()
@@ -720,12 +728,13 @@ def fit(mcpl_file_path, xml_file_path,
         allowed_bw_kwargs_silv = set()
         allowed_bw_kwargs_knn = {"K_eff", "k", "batch_size"} # bw_knn()
         allowed_bw_kwargs_mlcv = {"n_splits", "seed", "grid", "show"} # bw_mlcv()
+        bw_method_name = bw if isinstance(bw, str) else None
         bw_kwargs = {k:v for k,v in bw_kwargs.items()
                     if k in allowed_bw_kwargs_all
-                    or (bw == "auto" and k in allowed_bw_kwargs_auto)
-                    or (bw == "silv" and k in allowed_bw_kwargs_silv)
-                    or (bw == "knn" and k in allowed_bw_kwargs_knn)
-                    or (bw == "mlcv" and k in allowed_bw_kwargs_mlcv)}
+                    or (bw_method_name == "auto" and k in allowed_bw_kwargs_auto)
+                    or (bw_method_name == "silv" and k in allowed_bw_kwargs_silv)
+                    or (bw_method_name == "knn" and k in allowed_bw_kwargs_knn)
+                    or (bw_method_name == "mlcv" and k in allowed_bw_kwargs_mlcv)}
         print("bw_kwargs that were accepted are:", str(bw_kwargs))
 
         if "grid" in bw_kwargs:
@@ -733,16 +742,24 @@ def fit(mcpl_file_path, xml_file_path,
         else:
             grids = [np.logspace(-0.1*(10*(i**0.5)+1), 0.1*(10*(i**0.5)**0.5+1), 10) for i in range(5)]
 
+    fit_succeeded = False
+    fit_errors = []
     for i_attempt, g in enumerate(grids):
-        if not g == 0:
+        if g is not no_grid:
             bw_kwargs["grid"] = g
         try:
             # the fit call below sets the source.scaling variable (which the constructor doesnt do)
             source.fit(**fitting_parameters, **bw_kwargs) # does not require kernel
-        except:
-            print("FAIL attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs))
+        except Exception as exc:
+            fit_errors.append(f"attempt {i_attempt}: {exc}")
+            print("FAIL attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs), "error:", str(exc))
         else:
+            fit_succeeded = True
             print("SUCCESS attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs))
+
+    if not fit_succeeded:
+        message = "All fit attempts failed: " + "; ".join(fit_errors)
+        raise RuntimeError(message)
 
     source.save(xmlfilename=xml_file_path, bwfile=bw_file_path, adjust_N=adjust_N)
 
