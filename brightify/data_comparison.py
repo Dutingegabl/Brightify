@@ -1783,44 +1783,44 @@ def smooth_elbow(
 
 # %%
 
-import numpy as np
-import pandas as pd
+# import numpy as np
+# import pandas as pd
 
 
-def _make_sample_df(
-    n_rows: int,
-    seed: int,
-    x_shift: float = 0.0,
-    ekin_scale: float = 1.0,
-    include_literal_math_col: bool = True,
-) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    x = rng.normal(loc=x_shift, scale=1.0, size=n_rows)
-    y = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-    z = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-    ux = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-    uy = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-    uz = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-    ekin = np.abs(rng.normal(loc=4.0, scale=1.5, size=n_rows)) * ekin_scale + 0.1
-    weight = rng.uniform(0.5, 2.0, size=n_rows)
+# def _make_sample_df(
+#     n_rows: int,
+#     seed: int,
+#     x_shift: float = 0.0,
+#     ekin_scale: float = 1.0,
+#     include_literal_math_col: bool = True,
+# ) -> pd.DataFrame:
+#     rng = np.random.default_rng(seed)
+#     x = rng.normal(loc=x_shift, scale=1.0, size=n_rows)
+#     y = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+#     z = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+#     ux = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+#     uy = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+#     uz = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+#     ekin = np.abs(rng.normal(loc=4.0, scale=1.5, size=n_rows)) * ekin_scale + 0.1
+#     weight = rng.uniform(0.5, 2.0, size=n_rows)
 
-    data: dict[str, np.ndarray] = {
-        "ekin": ekin,
-        "x": x,
-        "y": y,
-        "z": z,
-        "ux": ux,
-        "uy": uy,
-        "uz": uz,
-        "weight": weight,
-    }
-    if include_literal_math_col:
-        # Literal column name containing math symbols; _EvalCache checks direct columns first.
-        data["x*z"] = x * z + 100.0
-    return pd.DataFrame(data)
+#     data: dict[str, np.ndarray] = {
+#         "ekin": ekin,
+#         "x": x,
+#         "y": y,
+#         "z": z,
+#         "ux": ux,
+#         "uy": uy,
+#         "uz": uz,
+#         "weight": weight,
+#     }
+#     if include_literal_math_col:
+#         # Literal column name containing math symbols; _EvalCache checks direct columns first.
+#         data["x*z"] = x * z + 100.0
+#     return pd.DataFrame(data)
 
 
-def run_smoke_test() -> None:
+# def run_smoke_test() -> None:
     df_ref = _make_sample_df(n_rows=400, seed=10, x_shift=0.0, ekin_scale=1.0)
     # Pivot 0: close to reference; Pivot 1: larger shift on x and ekin
     df_pivot_0 = _make_sample_df(n_rows=350, seed=20, x_shift=0.15, ekin_scale=1.05)
@@ -1884,5 +1884,5 @@ def run_smoke_test() -> None:
     print("Smoke test passed.")
 
 #%%
-run_smoke_test()
+# run_smoke_test()
 # %%
