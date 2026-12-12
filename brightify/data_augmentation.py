@@ -4,11 +4,12 @@
 # III. Generate (resample) more "synthetic" data that is similar to the original input data, using kdsource, in order to increase the statistics.
 # IV. Check how close the generated data is to other data (in particular to the original input data, i.e. if it converges)
 
-# required methods
+# implemented methods:
 # 1. read mcpl into dataframe, only the needed columns
+# Or read many mcpls into a generator of dataframes.
 # 2. write dataframe to mcpl
 # 3. detect geometry/metrics of data
-# 4. perform kds fit based on a geometry and other parameters
+# 4. perform kdsource fit based on a geometry and other parameters
 # 5. resample to mcpl based on original mcpl and fit output
 # 6. comparing of two dataframes, using of different metrics: see data_comparison.py
 
@@ -25,6 +26,9 @@ import kdsource.api as kds
 import scipy.spatial.transform as st
 from brightify.data_comparison import *
 from xml.etree.ElementTree import parse
+from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
+from typing import Union
 
 # ----- CONSTANTS -----
 
@@ -277,6 +281,62 @@ def read_df_from_mcpl(mcpl_file_path, n: int =-1, columns: set = {"ekin","pdgcod
         data = data[:n]
     return data
 
+
+FilePathLike = Union[str, Path]
+NInput = Union[int, Sequence[int], Iterable[int]]
+
+def iter_dfs_from_mcpl(
+    mcpl_file_paths: Iterable[FilePathLike],
+    n: NInput = -1,
+    columns: set = {"ekin","pdgcode","x","y","z","ux","uy","uz","weight","time","polx","poly","polz","userflags"},
+) -> Iterator[pd.DataFrame]:
+    """Lazily yield a DataFrame for each MCPL file path in ``mcpl_file_paths``.
+
+    ``n`` can be a single integer applied to every file (``-1`` means read all),
+    or an iterable/sequence of per-file ``n`` values matching ``mcpl_file_paths``.
+    """
+    if isinstance(mcpl_file_paths, (str, bytes)) or not isinstance(mcpl_file_paths, Iterable):
+        raise ValueError("mcpl_file_paths must be an iterable of file paths.")
+    per_file_n_mode = not isinstance(n, (int, bool)) and not isinstance(n, (str, bytes)) and isinstance(n, Iterable)
+    if not per_file_n_mode and (isinstance(n, bool) or not isinstance(n, int)):
+        raise ValueError("n must be an int or an iterable of ints.")
+    n_iter: Iterator[int] | None = None
+    if per_file_n_mode:
+        if isinstance(n, Sequence):
+            n_list = list(n)
+            for val in n_list:
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"Each entry in n must be an int, got {val!r}.")
+            n_iter = iter(n_list)
+        else:
+            def _validated_n_gen() -> Iterator[int]:
+                for val in n:  # type: ignore[union-attr]
+                    if isinstance(val, bool) or not isinstance(val, int):
+                        raise ValueError(f"Each entry in n must be an int, got {val!r}.")
+                    yield val
+            n_iter = _validated_n_gen()
+    col_set = set(columns)
+    for file_path in mcpl_file_paths:
+        if per_file_n_mode:
+            assert n_iter is not None
+            try:
+                file_n = next(n_iter)
+            except StopIteration as exc:
+                raise ValueError("n iterable has fewer elements than mcpl_file_paths.") from exc
+        else:
+            file_n = n  # type: ignore[assignment]
+        if file_n < -1:
+            raise ValueError(f"n must be -1 or a non-negative integer, got {file_n}.")
+        yield read_df_from_mcpl(file_path, n=file_n, columns=col_set)
+    if per_file_n_mode:
+        assert n_iter is not None
+        try:
+            next(n_iter)
+            raise ValueError("n iterable has more elements than mcpl_file_paths.")
+        except StopIteration:
+            pass
+
+
 # ----- 2. -----
 def write_df_to_mcpl(data: pd.DataFrame, mcpl_file_path, double_prec=False, force=False):
     """
@@ -297,6 +357,7 @@ def write_df_to_mcpl(data: pd.DataFrame, mcpl_file_path, double_prec=False, forc
             write_data[col] = None
     # call the write_mcpl method using the process_func wrapper to avoid kernel crash and see reasons for failure (e.g. bad columns, negative energy etc.)
     process_func(kds.write_mcpl, filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
+
 
 # ----- 3. -----
 def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for_neutrons=True, prefer_cartesian_output: bool = True):
@@ -467,6 +528,7 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
     
     return metrics
 
+
 # ----- 4. -----
 
 def load_source(xml_file_path):
@@ -497,7 +559,7 @@ def load_source(xml_file_path):
         kernel = "epa"
     elif kernel == "b":
         kernel = "box"
-    plist = kde.PList.load(root.find("PList"))
+    plist = kds.PList.load(root.find("PList"))
     geom = kds.Geometry.load(root.find("Geom"))
     scaling = np.array(root.find("scaling").text.split(), dtype="float64")
     bw_el = root.find("BW")
@@ -689,6 +751,7 @@ def fit(mcpl_file_path, xml_file_path,
     else:
         return xml_file_path, None
 
+
 # ----- 5. -----
 def resample(xml_file_path, mcpl_file_path, amount,
              rng=None,
@@ -700,218 +763,15 @@ def resample(xml_file_path, mcpl_file_path, amount,
               "force": overwrite_if_exists}
     process_func(kds.resample_to_mcpl, **params)
 
+
 # ----- 6. -----
 # see data_comparison.py
 
 
-# -------------- UNUSED: --------------
+# -------------- UNUSED / Not yet implemented: --------------
 
 # def check_statistics(self, resolution):
 #     """
 #     Analyze the data and return a value between 0 and 1 that indicates how good the statistics is for the desired resolution.
 #     """
 #     return
-
-# def resample_df(
-#     source,
-#     dest,
-#     nout,
-#     rng=None,
-#     force=False,
-#     no_df=False,
-#     del_dest=False,
-#     del_source=False,
-# ):
-#     """
-#     Generates data at `dest` and by default returns it as a pandas dataframe.
-#     - source: source model .xml file (which contains the original data path that is required for sampling)
-#     - dest: a file path with .mcpl.gz ending
-#     - nout: amount of particles generated
-#     - rng: rng parameter
-#     - force: whether `dest` file may be overwritten if it already exists
-#     - no_df: whether you do NOT want to receive a dataframe for some reason
-#     - del_dest: whether to delete file at `dest` in the end
-#     - del_source: whether or not to delete the source .xml file in the end
-
-#     Returns
-#     - pandas dataframe, or `dest`, or None
-#     """
-#     # print("Amount of particles to generate:", str(nout))
-#     kds.resample_to_mcpl(
-#         kds_sourcefile=source,
-#         destination_mcpl=dest,
-#         nout=nout,
-#         rng=rng,
-#         force=force,
-#     )
-#     # print("Data generated at", dest)
-#     if not no_df:
-#         data = read_data(dest)
-#     if del_dest:
-#         Path(dest).unlink()
-#     if del_source:
-#         Path(source).unlink()
-#     if not no_df:
-#         return data
-#     if not del_dest:
-#         return dest
-#     return None
-
-# def resample_df_gen(source, dest, nout, rng=None, del_dest=False, del_source=False):
-#     """
-#     A generator for dataframes via the resample method using an intermediate mcpl.gz file at `dest`. ATTENTION: Overwrites `dest` in each iteration!
-#     - source: source model .xml file (which contains the original data path that is required for sampling)
-#     - dest: a file path with .mcpl.gz ending
-#     - nout: amount of particles per dataframe
-#     - rng: If you specify it, it will be used for all the generated data. If None, uses new random rng for each iteration.
-#     - del_dest: whether or not to delete the most recent intermediate mcpl.gz file on the disk
-#     - del_source: whether or not to delete the source .xml file in the end (after the generator has stopped)
-#     """
-#     try:
-#         while True:
-#             yield resample_df(
-#                 source=source,
-#                 dest=dest,
-#                 nout=nout,
-#                 rng=rng,
-#                 force=True,
-#                 no_df=False,
-#                 del_dest=del_dest,
-#                 del_source=False,
-#             )
-#     finally:
-#         if del_source:
-#             Path(source).unlink()
-
-# def generate_data( 
-#         inputFile,
-#         output_path=None,
-#         overwrite_output=False,
-#         n_gen=1_000,
-#         pt="n",
-#         n_fit=-1,
-#         kernel="gaussian",
-#         bw="silv",
-#         pCurrent=1.0,
-#         model_path=None,
-#         overwrite_model=False,
-#         generator=False,
-#     ):
-#         """
-#         Generates data similar to inputFile using kdsource, which uses KDE (Kernel Density Estimation) modeling.
-
-#         Parameters
-#         ---
-#         - inputFile: file path to input data; requires ending `.mcpl` or `.mcpl.gz`
-#         - output_path: file path for generated data (optional, see "Returns" section); file ending will be `.mcpl.gz`
-#         - overwrite_output: whether already existing file at output_path may be overwritten
-#         - n_gen: amount of particles to generate
-#         - pt: particle type ("n", "p", or "e") of generated particles and of input particles used for fitting the KDE model
-#         - n_fit: amount of input particles (with type `pt`) used for fitting of the source model (-1 means all)
-#         - kernel: kernel shape ("gaussian", "box", or "epa" (Epanechnikov))
-#         - bw: method for finding kernel bandwidth ("silv", "knn" or "mlcv")
-#         - pCurrent: total source particle current
-#         - model_path: where to save the model xml file (None makes it temporary)
-#         - overwrite_model: whether already existing file at model_path may be overwritten
-#         - generator: whether you want a generator for dataframes instead of one dataframe. `n_gen` will be the amount per yield.
-
-#         Returns
-#         ---
-#         - If output_path is specified: None. (The data will be saved to the file.)
-#         - If output_path is None: Pandas dataframe. Or, if `generator` is True: Generator of pandas dataframes.
-#         """
-
-#         inputFile = str(Path(inputFile).absolute())
-
-#         return_a_df = False
-#         output_is_temp = False
-#         model_is_temp = False
-
-#         if output_path is not None:
-#             output_path = Path(output_path).absolute().with_suffix(".mcpl.gz")
-#             if output_path.exists() and not overwrite_output:
-#                 raise ValueError(
-#                     "Output file already exists and overwriting is not allowed"
-#                 )
-#             output_path = str(output_path)
-#         else:
-#             return_a_df = True
-#             output_path = str(Path(tempfile.gettempdir()) / "brightify_kdsource.mcpl.gz")
-#             output_is_temp = True
-
-#         if model_path is not None:
-#             model_path = Path(model_path).absolute().with_suffix(".xml")
-#             if model_path.exists() and not overwrite_model:
-#                 raise ValueError("Model file already exists and overwriting is not allowed")
-#             model_path = str(model_path)
-#         else:
-#             model_path = str(Path(tempfile.gettempdir()) / "brightify_kdsource.xml")
-#             model_is_temp = True
-
-#         my_input_plist = kds.PList(
-#             filename=inputFile,
-#             readformat="mcpl",
-#             pt=pt,
-#             trasl=None,
-#             rot=None,
-#             switch_x2z=False,
-#             set_params=True,
-#         )
-#         # print(vars(my_input_plist))
-
-#         my_energy = kds.geom.Energy()
-#         my_time = kds.geom.Time()
-#         my_position = kds.geom.Vol()
-#         my_directions = kds.geom.Isotrop()
-#         my_geometry = kds.Geometry([my_energy, my_time, my_position, my_directions])
-#         # print(vars(my_geometry))
-
-#         my_source = kds.KDSource(
-#             plist=my_input_plist, geom=my_geometry, bw=bw, J=pCurrent, kernel=kernel
-#         )
-#         # print(vars(my_source))
-
-#         if n_fit == -1 or n_fit > my_input_plist.N:
-#             n_fit = my_input_plist.N
-#         # print("Amount of particles for fitting:", n_fit)
-
-#         my_source.fit(N=n_fit)
-
-#         model_path = str(Path(my_source.save(xmlfilename=model_path)).absolute())
-#         # if not model_is_temp:
-#         #     print("Source model saved to", model_path)
-#         # else:
-#         #     print("Temporary source model saved to", model_path)
-
-#         if not return_a_df:
-#             kds.resample_to_mcpl(
-#                 kds_sourcefile=model_path,
-#                 destination_mcpl=output_path,
-#                 nout=n_gen,
-#                 rng=None,
-#                 force=True,
-#             )
-#             if model_is_temp:
-#                 Path(model_path).unlink()
-#             return output_path
-#         else:
-#             if not generator:
-#                 return resample_df(
-#                     source=model_path,
-#                     dest=output_path,
-#                     nout=n_gen,
-#                     rng=None,
-#                     force=True,
-#                     no_df=False,
-#                     del_dest=output_is_temp,
-#                     del_source=model_is_temp,
-#                 )
-#             else:
-#                 return resample_df_gen(
-#                     source=model_path,
-#                     dest=output_path,
-#                     nout=n_gen,
-#                     rng=None,
-#                     del_dest=output_is_temp,
-#                     del_source=model_is_temp,
-#                 )
