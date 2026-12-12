@@ -497,7 +497,7 @@ def load_source(xml_file_path):
         kernel = "epa"
     elif kernel == "b":
         kernel = "box"
-    plist = kde.PList.load(root.find("PList"))
+    plist = kds.PList.load(root.find("PList"))
     geom = kds.Geometry.load(root.find("Geom"))
     scaling = np.array(root.find("scaling").text.split(), dtype="float64")
     bw_el = root.find("BW")
