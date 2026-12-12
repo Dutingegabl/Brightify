@@ -1494,8 +1494,6 @@ def combine_super_outputs(
     except Exception as exc:
         _report_bad_input(verbose, str(exc), allowed_hint)
         raise
-        _report_bad_input(verbose, str(exc), allowed_hint)
-        raise
 
 
 def evaluate_pivots_against_reference(
@@ -1575,8 +1573,7 @@ def evaluate_pivots_against_reference(
                 )
             per_pivot_outputs.append(piv_res)
 
-        pivot_indices = np.arange(len(pivots), dtype=np.int64)
-        interlaced, _ = combine_super_outputs(
+        interlaced = combine_super_outputs(
             per_pivot_outputs, verbose=verbose
         )
         return interlaced
@@ -1786,111 +1783,106 @@ def smooth_elbow(
 
 # %%
 
-# import numpy as np
-# import pandas as pd
+import numpy as np
+import pandas as pd
 
 
-# def _make_sample_df(
-#     n_rows: int,
-#     seed: int,
-#     x_shift: float = 0.0,
-#     ekin_scale: float = 1.0,
-#     include_literal_math_col: bool = True,
-# ) -> pd.DataFrame:
-#     rng = np.random.default_rng(seed)
-#     x = rng.normal(loc=x_shift, scale=1.0, size=n_rows)
-#     y = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     z = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     ux = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     uy = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     uz = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     ekin = np.abs(rng.normal(loc=4.0, scale=1.5, size=n_rows)) * ekin_scale + 0.1
-#     weight = rng.uniform(0.5, 2.0, size=n_rows)
+def _make_sample_df(
+    n_rows: int,
+    seed: int,
+    x_shift: float = 0.0,
+    ekin_scale: float = 1.0,
+    include_literal_math_col: bool = True,
+) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    x = rng.normal(loc=x_shift, scale=1.0, size=n_rows)
+    y = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+    z = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+    ux = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+    uy = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+    uz = rng.normal(loc=0.0, scale=1.0, size=n_rows)
+    ekin = np.abs(rng.normal(loc=4.0, scale=1.5, size=n_rows)) * ekin_scale + 0.1
+    weight = rng.uniform(0.5, 2.0, size=n_rows)
 
-#     data: dict[str, np.ndarray] = {
-#         "ekin": ekin,
-#         "x": x,
-#         "y": y,
-#         "z": z,
-#         "ux": ux,
-#         "uy": uy,
-#         "uz": uz,
-#         "weight": weight,
-#     }
-#     if include_literal_math_col:
-#         # Literal column name containing math symbols; _EvalCache checks direct columns first.
-#         data["x*z"] = x * z + 100.0
-#     return pd.DataFrame(data)
+    data: dict[str, np.ndarray] = {
+        "ekin": ekin,
+        "x": x,
+        "y": y,
+        "z": z,
+        "ux": ux,
+        "uy": uy,
+        "uz": uz,
+        "weight": weight,
+    }
+    if include_literal_math_col:
+        # Literal column name containing math symbols; _EvalCache checks direct columns first.
+        data["x*z"] = x * z + 100.0
+    return pd.DataFrame(data)
 
 
-# def run_smoke_test() -> None:
-#     df_ref = _make_sample_df(n_rows=400, seed=10, x_shift=0.0, ekin_scale=1.0)
-#     # Pivot 0: close to reference; Pivot 1: larger shift on x and ekin
-#     df_pivot_0 = _make_sample_df(n_rows=350, seed=20, x_shift=0.15, ekin_scale=1.05)
-#     df_pivot_1 = _make_sample_df(n_rows=380, seed=30, x_shift=1.80, ekin_scale=2.20)
+def run_smoke_test() -> None:
+    df_ref = _make_sample_df(n_rows=400, seed=10, x_shift=0.0, ekin_scale=1.0)
+    # Pivot 0: close to reference; Pivot 1: larger shift on x and ekin
+    df_pivot_0 = _make_sample_df(n_rows=350, seed=20, x_shift=0.15, ekin_scale=1.05)
+    df_pivot_1 = _make_sample_df(n_rows=380, seed=30, x_shift=1.80, ekin_scale=2.20)
 
-#     combos = [
-#         ["ekin"],
-#         ["sqrt(ekin)"],
-#         ["x*z"],          # resolves to existing direct column "x*z"
-#         ["ux**2 + uy**2"],  # evaluated dynamically as a safe formula
-#         ["x", "z"],
-#     ]
+    combos = [
+        ["ekin"],
+        ["sqrt(ekin)"],
+        ["x*z"],          # resolves to existing direct column "x*z"
+        ["ux**2 + uy**2"],  # evaluated dynamically as a safe formula
+        ["x", "z"],
+    ]
 
-#     out_raw, idx_raw = evaluate_pivots_against_reference(
-#         pivot_dfs=[df_pivot_0, df_pivot_1],
-#         reference_df=df_ref,
-#         columns=combos,
-#         scaling_factor=0.5,
-#         normalize_01=False,
-#         verbose=True,
-#     )
+    out_raw = evaluate_pivots_against_reference(
+        pivot_dfs=(df for df in (df_pivot_0, df_pivot_1)),
+        reference_df=df_ref,
+        columns=combos,
+        scaling_factor=0.5,
+        normalize_01=False,
+        verbose=True,
+    )
 
-#     out_norm, idx_norm = evaluate_pivots_against_reference(
-#         pivot_dfs=[df_pivot_0, df_pivot_1],
-#         reference_df=df_ref,
-#         columns=combos,
-#         scaling_factor=0.5,
-#         normalize_01=True,
-#         verbose=True,
-#     )
+    out_norm = evaluate_pivots_against_reference(
+        pivot_dfs=(df for df in (df_pivot_0, df_pivot_1)),
+        reference_df=df_ref,
+        columns=combos,
+        scaling_factor=0.5,
+        normalize_01=True,
+        verbose=True,
+    )
 
-#     # Reproducibility check across repeated calls
-#     out_norm_repeat, idx_norm_repeat = evaluate_pivots_against_reference(
-#         pivot_dfs=[df_pivot_0, df_pivot_1],
-#         reference_df=df_ref,
-#         columns=combos,
-#         scaling_factor=0.5,
-#         normalize_01=True,
-#         verbose=False,
-#     )
+    # Reproducibility check across repeated calls
+    out_norm_repeat = evaluate_pivots_against_reference(
+        pivot_dfs=(df for df in (df_pivot_0, df_pivot_1)),
+        reference_df=df_ref,
+        columns=combos,
+        scaling_factor=0.5,
+        normalize_01=True,
+        verbose=False,
+    )
 
-#     assert np.array_equal(idx_raw, np.array([0, 1], dtype=np.int64))
-#     assert np.array_equal(idx_norm, np.array([0, 1], dtype=np.int64))
-#     assert np.array_equal(idx_norm, idx_norm_repeat)
+    for metric_name, combo_map in out_norm.items():
+        for combo, arr in combo_map.items():
+            assert isinstance(arr, np.ndarray) and arr.shape == (2,)
+            assert np.all(np.isfinite(arr))
+            assert np.all((arr >= 0.0) & (arr <= 1.0)), f"{metric_name} {combo} out of [0, 1]: {arr}"
+            assert np.allclose(arr, out_norm_repeat[metric_name][combo], atol=1e-12)
 
-#     for metric_name, combo_map in out_norm.items():
-#         for combo, arr in combo_map.items():
-#             assert isinstance(arr, np.ndarray) and arr.shape == (2,)
-#             assert np.all(np.isfinite(arr))
-#             assert np.all((arr >= 0.0) & (arr <= 1.0)), f"{metric_name} {combo} out of [0, 1]: {arr}"
-#             assert np.allclose(arr, out_norm_repeat[metric_name][combo], atol=1e-12)
+    # Pivot 1 has a larger shift than Pivot 0 on ("x", "z") and ("ekin",)
+    for metric_name in ("wasserstein_distance", "energy_distance", "mmd_squared", "c2st"):
+        raw_xz = out_raw[metric_name][("x", "z")]
+        norm_xz = out_norm[metric_name][("x", "z")]
+        assert raw_xz[1] > raw_xz[0], f"Expected raw {metric_name} pivot 1 > pivot 0: {raw_xz}"
+        assert norm_xz[1] > norm_xz[0], f"Expected norm {metric_name} pivot 1 > pivot 0: {norm_xz}"
 
-#     # Pivot 1 has a larger shift than Pivot 0 on ("x", "z") and ("ekin",)
-#     for metric_name in ("wasserstein_distance", "energy_distance", "mmd_squared", "c2st"):
-#         raw_xz = out_raw[metric_name][("x", "z")]
-#         norm_xz = out_norm[metric_name][("x", "z")]
-#         assert raw_xz[1] > raw_xz[0], f"Expected raw {metric_name} pivot 1 > pivot 0: {raw_xz}"
-#         assert norm_xz[1] > norm_xz[0], f"Expected norm {metric_name} pivot 1 > pivot 0: {norm_xz}"
+    for combo in [("ekin",), ("sqrt(ekin)",), ("x*z",), ("ux**2 + uy**2",), ("x", "z")]:
+        w_raw = out_raw["wasserstein_distance"][combo]
+        w_01 = out_norm["wasserstein_distance"][combo]
+        print(f"combo={combo} | W1 raw={np.round(w_raw, 4)} | W1 norm01={np.round(w_01, 4)}")
 
-#     print("Pivot indices:", idx_norm)
-#     for combo in [("ekin",), ("sqrt(ekin)",), ("x*z",), ("ux**2 + uy**2",), ("x", "z")]:
-#         w_raw = out_raw["wasserstein_distance"][combo]
-#         w_01 = out_norm["wasserstein_distance"][combo]
-#         print(f"combo={combo} | W1 raw={np.round(w_raw, 4)} | W1 norm01={np.round(w_01, 4)}")
-
-#     print("Smoke test passed.")
+    print("Smoke test passed.")
 
 #%%
-# run_smoke_test()
+run_smoke_test()
 # %%
