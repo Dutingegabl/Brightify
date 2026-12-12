@@ -25,6 +25,9 @@ import kdsource.api as kds
 import scipy.spatial.transform as st
 from brightify.data_comparison import *
 from xml.etree.ElementTree import parse
+from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
+from typing import Union
 
 # ----- CONSTANTS -----
 
@@ -277,6 +280,62 @@ def read_df_from_mcpl(mcpl_file_path, n: int =-1, columns: set = {"ekin","pdgcod
         data = data[:n]
     return data
 
+
+FilePathLike = Union[str, Path]
+NInput = Union[int, Sequence[int], Iterable[int]]
+
+def iter_dfs_from_mcpl(
+    mcpl_file_paths: Iterable[FilePathLike],
+    n: NInput = -1,
+    columns: set = {"ekin","pdgcode","x","y","z","ux","uy","uz","weight","time","polx","poly","polz","userflags"},
+) -> Iterator[pd.DataFrame]:
+    """Lazily yield a DataFrame for each MCPL file path in ``mcpl_file_paths``.
+
+    ``n`` can be a single integer applied to every file (``-1`` means read all),
+    or an iterable/sequence of per-file ``n`` values matching ``mcpl_file_paths``.
+    """
+    if isinstance(mcpl_file_paths, (str, bytes)) or not isinstance(mcpl_file_paths, Iterable):
+        raise ValueError("mcpl_file_paths must be an iterable of file paths.")
+    per_file_n_mode = not isinstance(n, (int, bool)) and not isinstance(n, (str, bytes)) and isinstance(n, Iterable)
+    if not per_file_n_mode and (isinstance(n, bool) or not isinstance(n, int)):
+        raise ValueError("n must be an int or an iterable of ints.")
+    n_iter: Iterator[int] | None = None
+    if per_file_n_mode:
+        if isinstance(n, Sequence):
+            n_list = list(n)
+            for val in n_list:
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"Each entry in n must be an int, got {val!r}.")
+            n_iter = iter(n_list)
+        else:
+            def _validated_n_gen() -> Iterator[int]:
+                for val in n:  # type: ignore[union-attr]
+                    if isinstance(val, bool) or not isinstance(val, int):
+                        raise ValueError(f"Each entry in n must be an int, got {val!r}.")
+                    yield val
+            n_iter = _validated_n_gen()
+    col_set = set(columns)
+    for file_path in mcpl_file_paths:
+        if per_file_n_mode:
+            assert n_iter is not None
+            try:
+                file_n = next(n_iter)
+            except StopIteration as exc:
+                raise ValueError("n iterable has fewer elements than mcpl_file_paths.") from exc
+        else:
+            file_n = n  # type: ignore[assignment]
+        if file_n < -1:
+            raise ValueError(f"n must be -1 or a non-negative integer, got {file_n}.")
+        yield read_df_from_mcpl(file_path, n=file_n, columns=col_set)
+    if per_file_n_mode:
+        assert n_iter is not None
+        try:
+            next(n_iter)
+            raise ValueError("n iterable has more elements than mcpl_file_paths.")
+        except StopIteration:
+            pass
+
+
 # ----- 2. -----
 def write_df_to_mcpl(data: pd.DataFrame, mcpl_file_path, double_prec=False, force=False):
     """
@@ -297,6 +356,7 @@ def write_df_to_mcpl(data: pd.DataFrame, mcpl_file_path, double_prec=False, forc
             write_data[col] = None
     # call the write_mcpl method using the process_func wrapper to avoid kernel crash and see reasons for failure (e.g. bad columns, negative energy etc.)
     process_func(kds.write_mcpl, filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
+
 
 # ----- 3. -----
 def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for_neutrons=True, prefer_cartesian_output: bool = True):
@@ -466,6 +526,7 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
             metrics.append(kds.geom.Time())
     
     return metrics
+
 
 # ----- 4. -----
 
@@ -689,6 +750,7 @@ def fit(mcpl_file_path, xml_file_path,
     else:
         return xml_file_path, None
 
+
 # ----- 5. -----
 def resample(xml_file_path, mcpl_file_path, amount,
              rng=None,
@@ -699,6 +761,7 @@ def resample(xml_file_path, mcpl_file_path, amount,
               "rng": rng,
               "force": overwrite_if_exists}
     process_func(kds.resample_to_mcpl, **params)
+
 
 # ----- 6. -----
 # see data_comparison.py
