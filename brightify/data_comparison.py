@@ -1,4 +1,18 @@
 # %%
+"""Weighted DataFrame comparison and pivot-sweep utilities.
+
+The module compares two pandas DataFrames or a reference DataFrame against
+ordered pivots. It supports existing column names, validated arithmetic
+formulas over existing columns, univariate and multivariate combinations,
+weighted distribution metrics, classifier-based comparison, and elbow
+localization for pivot curves.
+
+Monte Carlo weights are read from the ``weight`` column and are normalized
+by each metric where a probability distribution is required. Computation is
+sample-bounded for large inputs, and all public metric methods return a
+mapping from column/formula combinations to scalar scores.
+"""
+
 import ast
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -11,7 +25,8 @@ import matplotlib.pyplot as plt
 from scipy.signal import savgol_filter
 import numpy as np
 import pandas as pd
-from scipy.optimize import linear_sum_assignment
+from scipy.optimize import linprog
+from scipy.sparse import coo_matrix
 from scipy.spatial.distance import cdist, jensenshannon
 from scipy.stats import entropy
 from scipy.stats import wasserstein_distance as _scipy_wasserstein
@@ -52,6 +67,7 @@ _ALLOWED_FORMULA_FUNCS = (
 # -------------------------
 
 def _report_bad_input(verbose: bool, message: str, allowed_hint: str) -> None:
+    """Print a concise input-error diagnostic only when verbose diagnostics are enabled."""
     if verbose:
         print(f"[Input Error] {message}\n  Allowed: {allowed_hint}", file=sys.stderr)
 
@@ -60,39 +76,46 @@ def _report_bad_input(verbose: bool, message: str, allowed_hint: str) -> None:
 # -----------------------
 
 def _safe_div(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Evaluate division without emitting floating-point warnings; invalid results become NaN."""
     with np.errstate(divide="ignore", invalid="ignore"):
         out = np.true_divide(a, b)
     return np.where(np.isfinite(out), out, np.nan)
 
 
 def _safe_floordiv(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Evaluate floor division safely, returning NaN for undefined values."""
     with np.errstate(divide="ignore", invalid="ignore"):
         out = np.floor_divide(a, b)
     return np.where(np.isfinite(out), out, np.nan)
 
 
 def _safe_pow(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Evaluate exponentiation safely, returning NaN for undefined values."""
     with np.errstate(divide="ignore", invalid="ignore"):
         out = np.power(a, b)
     return np.where(np.isfinite(out), out, np.nan)
 
 
 def _safe_sqrt(x: np.ndarray) -> np.ndarray:
+    """Return square roots for non-negative values and NaN for negative values."""
     with np.errstate(invalid="ignore"):
         return np.sqrt(np.where(x >= 0.0, x, np.nan))
 
 
 def _safe_log(x: np.ndarray) -> np.ndarray:
+    """Return natural logarithms for positive values and NaN otherwise."""
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.log(np.where(x > 0.0, x, np.nan))
 
 
 def _safe_log10(x: np.ndarray) -> np.ndarray:
+    """Return base-10 logarithms for positive values and NaN otherwise."""
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.log10(np.where(x > 0.0, x, np.nan))
 
 
 def _safe_log2(x: np.ndarray) -> np.ndarray:
+    """Return base-2 logarithms for positive values and NaN otherwise."""
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.log2(np.where(x > 0.0, x, np.nan))
 
@@ -196,6 +219,7 @@ def _extract_formula_names(expr: str) -> list[str]:
 def _eval_ast_node(
     node: ast.AST, n_rows: int, col_arrays: dict[str, np.ndarray]
 ) -> np.ndarray:
+    """Recursively evaluate one node of the restricted formula AST."""
     if isinstance(node, ast.Expression):
         return _eval_ast_node(node.body, n_rows, col_arrays)
 
@@ -268,6 +292,7 @@ def _evaluate_formula(
 # --------------------------------
 
 def _clamp_01(value: float) -> float:
+    """Clamp finite values to [0, 1] and map non-finite values to 1."""
     if not math.isfinite(value):
         return 1.0
     return min(1.0, max(0.0, float(value)))
@@ -276,7 +301,12 @@ def _clamp_01(value: float) -> float:
 def _finalize_dissimilarity_01(
     value: float, normalize_01: bool, bounded_max: float | None = None
 ) -> float:
-    """Ensure 0.0 represents highest similarity and 1.0 represents lowest similarity when normalized."""
+    """Convert a metric raw value to a raw score or dissimilarity score in [0, 1].
+
+    Bounded metrics are divided by ``bounded_max``. Unbounded metrics use
+    ``1 - exp(-value)``, so identical distributions tend toward 0 and increasingly
+    separated distributions tend toward 1 without assuming a finite theoretical upper bound.
+    """
     val = float(value)
     if not math.isfinite(val):
         return 1.0 if normalize_01 else float("inf")
@@ -289,6 +319,7 @@ def _finalize_dissimilarity_01(
 
 
 def _normalize_weights(weights: np.ndarray) -> np.ndarray:
+    """Normalize positive finite Monte Carlo weights, falling back to uniform weights."""
     w = np.asarray(weights, dtype=np.float64)
     w = np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
     total = float(np.sum(w))
@@ -298,7 +329,10 @@ def _normalize_weights(weights: np.ndarray) -> np.ndarray:
 
 
 def _dedup_preserve_order(items: Iterable[str]) -> tuple[str, ...]:
+    """Sort sets or preserve iterable order, then remove duplicate column/formula names."""
     ordered = sorted(items) if isinstance(items, set) else list(items)
+    if any(not isinstance(item, str) or not item.strip() for item in ordered):
+        raise ValueError("Every column/formula entry in a combination must be a non-empty string.")
     deduped = tuple(dict.fromkeys(ordered))
     if not deduped:
         raise ValueError("Column combination must not be empty.")
@@ -306,7 +340,13 @@ def _dedup_preserve_order(items: Iterable[str]) -> tuple[str, ...]:
 
 
 def _normalize_combinations(columns: ColumnsInput, verbose: bool = False) -> list[MetricKey]:
-    """Normalize a single column/formula, an iterable of columns/formulas, or nested combinations."""
+    """Normalize columns and formulas into ordered, deduplicated ``MetricKey`` tuples.
+
+    A string becomes one univariate key. A flat iterable becomes one univariate key
+    per item. A nested iterable becomes a key for each inner iterable, enabling
+    multivariate combinations. Existing DataFrame names and formula strings are
+    both represented as strings and resolved later.
+    """
     allowed_hint = (
         "str (column name or math formula like 'x*z' or 'sqrt(ekin)'), "
         "iterable of str (e.g. ['ekin', 'x*z']), or iterable of iterables of str "
@@ -319,10 +359,25 @@ def _normalize_combinations(columns: ColumnsInput, verbose: bool = False) -> lis
             return [(columns,)]
 
         if isinstance(columns, set):
-            items = sorted(columns)
-            if not items:
+            if not columns:
                 raise ValueError("columns set must not be empty.")
-            return [(col,) for col in items]
+            if all(isinstance(item, str) for item in columns):
+                items = sorted(columns)
+                return [(col,) for col in items]
+            if all(isinstance(item, Iterable) and not isinstance(item, str) for item in columns):
+                try:
+                    items = sorted(columns)
+                except Exception:
+                    items = list(columns)
+                combos = []
+                seen_combos = set()
+                for group in items:
+                    combo = _dedup_preserve_order(group)
+                    if combo not in seen_combos:
+                        seen_combos.add(combo)
+                        combos.append(combo)
+                return combos
+            raise ValueError("A set must contain only strings or only non-string iterables.")
 
         if not isinstance(columns, Iterable):
             raise ValueError(f"Expected str or iterable for columns, got {type(columns).__name__}.")
@@ -360,6 +415,35 @@ def _normalize_combinations(columns: ColumnsInput, verbose: bool = False) -> lis
         raise
 
 
+def _normalize_metric_names(
+    metrics: Iterable[str] | str | None,
+    verbose: bool = False,
+) -> list[str]:
+    """Normalize a metric name or iterable of names while preserving first occurrence."""
+    allowed_metrics = sorted(ALL_METRICS.keys())
+    allowed_hint = f"None (all metrics) or a metric name/subset of {allowed_metrics}."
+    try:
+        if metrics is None:
+            return allowed_metrics
+        if isinstance(metrics, str):
+            names = [metrics]
+        else:
+            if not isinstance(metrics, Iterable):
+                raise ValueError(f"metrics must be a metric name or iterable, got {type(metrics).__name__}.")
+            names = list(dict.fromkeys(metrics))
+        if not names:
+            raise ValueError("metrics must not be empty when provided.")
+        for name in names:
+            if not isinstance(name, str):
+                raise ValueError(f"Metric names must be strings, got {name!r}.")
+            if name not in ALL_METRICS:
+                raise ValueError(f"Unknown metric {name!r}.")
+        return names
+    except Exception as exc:
+        _report_bad_input(verbose, str(exc), allowed_hint)
+        raise
+
+
 def _scale_linear(
     base: int, sf: float, min_val: int = 1, max_val: int | None = None, verbose: bool = False
 ) -> int:
@@ -377,18 +461,20 @@ def _scale_linear(
 
 
 def _nd_bins_per_axis(base_bins: int, n_dims: int, sf: float) -> int:
-    """Consistent per-axis bin budget scaling linearly with scaling_factor across combinations."""
+    """Choose a bounded per-axis bin count, decreasing the count as dimensionality grows."""
     per_axis_base = max(4, base_bins // max(1, min(4, n_dims)))
     return _scale_linear(per_axis_base, sf, min_val=2, max_val=32)
 
 
 def _col_rng(random_state: int, col: str) -> np.random.Generator:
+    """Create a deterministic sampler seeded from the random state and column/formula text."""
     digest = hashlib.blake2b(col.encode("utf-8"), digest_size=8).digest()
     col_seed = int.from_bytes(digest, "little")
     return np.random.default_rng([int(random_state), col_seed])
 
 
 def _combo_rng(random_state: int, combo: MetricKey) -> np.random.Generator:
+    """Create a deterministic sampler seeded from the random state and a metric key."""
     payload = "\x1f".join(combo).encode("utf-8")
     digest = hashlib.blake2b(payload, digest_size=8).digest()
     combo_seed = int.from_bytes(digest, "little")
@@ -396,6 +482,7 @@ def _combo_rng(random_state: int, combo: MetricKey) -> np.random.Generator:
 
 
 def _fit_weighted_scaler(X: np.ndarray, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Fit weighted per-column means and standard deviations for multivariate scaling."""
     w_norm = _normalize_weights(w)
     mean = np.sum(X * w_norm[:, None], axis=0)
     var = np.sum(w_norm[:, None] * ((X - mean) ** 2), axis=0)
@@ -405,6 +492,7 @@ def _fit_weighted_scaler(X: np.ndarray, w: np.ndarray) -> tuple[np.ndarray, np.n
 
 
 def _apply_weighted_scaler(X: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
+    """Apply one fitted weighted scaler to a multivariate NumPy matrix."""
     return (X - mean) / std
 
 
@@ -432,8 +520,10 @@ class _EvalCache:
     ] = field(default_factory=dict)
     _bounds_cache: dict[str, tuple[float, float]] = field(default_factory=dict)
     _scalar_cache: dict[tuple[object, ...], float] = field(default_factory=dict)
+    _formula_cache_limit: int = 4
 
     def _validate_dataframes(self) -> None:
+        """Validate DataFrame types, non-empty shapes, and required weight columns."""
         if not isinstance(self.df_p, pd.DataFrame) or not isinstance(self.df_q, pd.DataFrame):
             msg = "df_p and df_q must be pandas DataFrames."
             _report_bad_input(self.verbose, msg, "two non-empty pandas.DataFrame objects with a 'weight' column.")
@@ -448,6 +538,7 @@ class _EvalCache:
             raise KeyError(msg)
 
     def _weights(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return cached float64 copies/views of the two Monte Carlo weight columns."""
         self._validate_dataframes()
         if self._wp is None or self._wq is None:
             self._wp = self.df_p[WEIGHT_COLUMN].to_numpy(dtype=np.float64, copy=False)
@@ -455,6 +546,7 @@ class _EvalCache:
         return self._wp, self._wq
 
     def _base_envs(self) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """Build and cache formula environments from identifier-shaped DataFrame columns."""
         self._validate_dataframes()
         if self._p_base_env is None:
             self._p_base_env = {
@@ -471,6 +563,7 @@ class _EvalCache:
         return self._p_base_env, self._q_base_env
 
     def _is_direct_column(self, token: str) -> bool:
+        """Return whether a token names a real column in both DataFrames."""
         return token in self.df_p.columns and token in self.df_q.columns
 
     def _series_1d(self, token: str) -> tuple[np.ndarray, np.ndarray]:
@@ -495,16 +588,22 @@ class _EvalCache:
                 )
                 raise
 
-        self._p_cols[token] = p_arr
-        self._q_cols[token] = q_arr
+        p_formula_cached = sum(1 for k in self._p_cols if k not in self.df_p.columns)
+        q_formula_cached = sum(1 for k in self._q_cols if k not in self.df_q.columns)
+        if self._is_direct_column(token) or p_formula_cached < self._formula_cache_limit:
+            self._p_cols[token] = p_arr
+        if self._is_direct_column(token) or q_formula_cached < self._formula_cache_limit:
+            self._q_cols[token] = q_arr
         return p_arr, q_arr
 
     def _raw_1d(self, col: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Resolve a 1D token and return its values and both weight arrays."""
         p, q = self._series_1d(col)
         wp, wq = self._weights()
         return p, q, wp, wq
 
     def bounds_1d(self, col: str) -> tuple[float, float]:
+        """Return cached finite minimum and maximum bounds shared by P and Q."""
         cached = self._bounds_cache.get(col)
         if cached is not None:
             return cached
@@ -522,6 +621,7 @@ class _EvalCache:
     def sample_1d(
         self, col: str, cap: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Deterministically subsample positive-weight finite rows for a 1D metric."""
         key = (col, cap)
         cached = self._sample_1d_cache.get(key)
         if cached is not None:
@@ -616,6 +716,7 @@ class _EvalCache:
     def _standardize_pair(
         self, combo: MetricKey, X: np.ndarray, Y: np.ndarray, wx: np.ndarray, wy: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
+        """Fit a pooled weighted scaler and apply it to P and Q."""
         combined = np.vstack([X, Y])
         w_combined = np.concatenate([wx, wy])
         mean, std = _fit_weighted_scaler(combined, w_combined)
@@ -624,6 +725,7 @@ class _EvalCache:
     def standardized_nd(
         self, combo: MetricKey, cap: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return a cached, deterministically sampled and weighted-standardized pair."""
         key = (combo, cap)
         cached = self._std_nd_cache.get(key)
         if cached is not None:
@@ -640,6 +742,7 @@ class _EvalCache:
         return out
 
     def get_or_compute_scalar(self, cache_key: tuple[object, ...], fn: Callable[[], float]) -> float:
+        """Return a cached scalar or compute and cache it using ``fn``."""
         if cache_key in self._scalar_cache:
             return self._scalar_cache[cache_key]
         val = fn()
@@ -652,6 +755,7 @@ class _BatchEvalCache(_EvalCache):
     """Extends _EvalCache to share cached arrays, bounds, and scalar metrics across a batch."""
 
     def preload_combinations(self, combos: Iterable[MetricKey]) -> None:
+        """Resolve weights, formula environments, and univariate arrays before a batch."""
         self._weights()
         self._base_envs()
         for combo in combos:
@@ -675,6 +779,7 @@ class _SharedRefPivotCache(_BatchEvalCache):
     )
 
     def bind_reference(self, df_ref: pd.DataFrame | None = None) -> None:
+        """Bind and cache reference columns, weights, formula environment, and empty derived caches."""
         target_ref = self.ref_df if df_ref is None else df_ref
         if not isinstance(target_ref, pd.DataFrame) or len(target_ref) == 0:
             raise ValueError("reference_df must be a non-empty pandas.DataFrame.")
@@ -692,6 +797,7 @@ class _SharedRefPivotCache(_BatchEvalCache):
         self.ref_scaler_cache.clear()
 
     def _ref_series_1d(self, token: str) -> np.ndarray:
+        """Resolve and cache one reference column or formula as a 1D array."""
         if self.ref_w is None or self.ref_base_env is None:
             self.bind_reference()
         assert self.ref_base_env is not None
@@ -705,6 +811,7 @@ class _SharedRefPivotCache(_BatchEvalCache):
         return arr
 
     def _ref_bounds_1d(self, col: str) -> tuple[float, float]:
+        """Return cached finite bounds for a reference 1D column or formula."""
         if col in self.ref_bounds_cache:
             return self.ref_bounds_cache[col]
         arr = self._ref_series_1d(col)
@@ -717,6 +824,7 @@ class _SharedRefPivotCache(_BatchEvalCache):
         return bounds
 
     def _ref_scaler_nd(self, combo: MetricKey, cap: int) -> tuple[np.ndarray, np.ndarray]:
+        """Fit and cache a weighted reference-only multivariate scaler for one sample size."""
         key = (combo, cap)
         cached = self.ref_scaler_cache.get(key)
         if cached is not None:
@@ -772,6 +880,7 @@ class _SharedRefPivotCache(_BatchEvalCache):
         return _apply_weighted_scaler(X, mean, std), _apply_weighted_scaler(Y, mean, std)
 
     def for_pivot(self, df_pivot: pd.DataFrame) -> "_SharedRefPivotCache":
+        """Create a comparison view pairing each pivot DataFrame with the shared reference."""
         if self.ref_w is None or self.ref_base_env is None:
             self.bind_reference()
         if not isinstance(df_pivot, pd.DataFrame) or len(df_pivot) == 0:
@@ -827,12 +936,14 @@ class _SharedRefPivotCache(_BatchEvalCache):
 
 
 def _dist_sq(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Compute a numerically clipped pairwise squared-Euclidean distance matrix."""
     aa = np.sum(A**2, axis=1, keepdims=True)
     bb = np.sum(B**2, axis=1, keepdims=True)
     return np.clip(aa + bb.T - 2.0 * (A @ B.T), 0.0, None)
 
 
 def _weighted_off_diag_mean(mat: np.ndarray, w: np.ndarray) -> float:
+    """Return the normalized weighted mean of a matrix's off-diagonal entries."""
     n = mat.shape[0]
     if n <= 1:
         return 0.0
@@ -846,13 +957,56 @@ def _weighted_off_diag_mean(mat: np.ndarray, w: np.ndarray) -> float:
 
 
 def _weighted_pair_mean(mat: np.ndarray, wx: np.ndarray, wy: np.ndarray) -> float:
+    """Return the cross-distribution weighted mean of a pairwise matrix."""
     wx_norm = _normalize_weights(wx)
     wy_norm = _normalize_weights(wy)
     return float(np.sum(np.outer(wx_norm, wy_norm) * mat))
 
 
+def _weighted_nd_wasserstein(
+    X: np.ndarray,
+    Y: np.ndarray,
+    wx: np.ndarray,
+    wy: np.ndarray,
+) -> float:
+    """Compute exact weighted Euclidean 1-Wasserstein distance for empirical measures."""
+    wx_norm = _normalize_weights(wx)
+    wy_norm = _normalize_weights(wy)
+    n_x = len(X)
+    n_y = len(Y)
+    if n_x == 0 or n_y == 0:
+        return 0.0
+
+    costs = cdist(X, Y, metric="euclidean")
+    n_transport_vars = n_x * n_y
+    variable_ids = np.arange(n_transport_vars, dtype=np.int64)
+    row_supply = variable_ids // n_y
+    row_demand = n_x + (variable_ids % n_y)
+
+    row_ids = np.concatenate((row_supply, row_demand))
+    col_ids = np.concatenate((variable_ids, variable_ids))
+    constraint_matrix = coo_matrix(
+        (
+            np.ones(2 * n_transport_vars, dtype=np.float64),
+            (row_ids, col_ids),
+        ),
+        shape=(n_x + n_y, n_transport_vars),
+    ).tocsr()
+
+    result = linprog(
+        costs.ravel(order="C"),
+        A_eq=constraint_matrix,
+        b_eq=np.concatenate((wx_norm, wy_norm)),
+        bounds=(0.0, None),
+        method="highs",
+    )
+    if not result.success:
+        raise RuntimeError(f"Weighted multivariate Wasserstein optimization failed: {result.message}")
+    return float(max(0.0, result.fun))
+
+
 def _weighted_ks_stat(p: np.ndarray, wp: np.ndarray, q: np.ndarray, wq: np.ndarray) -> float:
-    """Two-sample weighted Kolmogorov-Smirnov statistic sup_x |F_P(x) - F_Q(x)| in [0, 1]."""
+    """Compute the weighted two-sample KS statistic, ``sup_x |F_P(x)-F_Q(x)|``."""
     if len(p) == 0 or len(q) == 0:
         return 1.0
 
@@ -885,12 +1039,14 @@ def _hist_probs(
     edges: np.ndarray,
     eps: float,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Bin two weighted samples on shared edges and return epsilon-smoothed probabilities."""
     p_prob = np.histogram(p, bins=edges, weights=wp)[0].astype(np.float64) + eps
     q_prob = np.histogram(q, bins=edges, weights=wq)[0].astype(np.float64) + eps
     return p_prob / np.sum(p_prob), q_prob / np.sum(q_prob)
 
 
 def _weighted_quantiles(values: np.ndarray, weights: np.ndarray, quantiles: np.ndarray) -> np.ndarray:
+    """Interpolate weighted sample quantiles, treating quantiles as percentages."""
     order = np.argsort(values, kind="mergesort")
     v_sorted = values[order]
     w_norm = _normalize_weights(weights[order])
@@ -903,6 +1059,7 @@ def _weighted_quantiles(values: np.ndarray, weights: np.ndarray, quantiles: np.n
 def _psi_edges(
     p: np.ndarray, wp: np.ndarray, lo: float, hi: float, n_bins: int
 ) -> np.ndarray:
+    """Build sample-weighted quantile edges with a small padded outer range."""
     quantiles = np.linspace(0.0, 100.0, n_bins + 1)
     pad = max(1e-12, 1e-6 * (hi - lo))
     edges = np.unique(_weighted_quantiles(p, wp, quantiles))
@@ -924,10 +1081,10 @@ def _grid_probs_nd(
     eps: float,
     use_quantiles_for_x: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Bin standardized multivariate samples into a sparse shared grid of occupied cells."""
     n_dims = X.shape[1]
     axis_indices_x: list[np.ndarray] = []
     axis_indices_y: list[np.ndarray] = []
-    shape: list[int] = []
 
     for d in range(n_dims):
         xd = X[:, d]
@@ -937,7 +1094,6 @@ def _grid_probs_nd(
         if lo == hi:
             axis_indices_x.append(np.zeros(len(xd), dtype=np.intp))
             axis_indices_y.append(np.zeros(len(yd), dtype=np.intp))
-            shape.append(1)
             continue
 
         if use_quantiles_for_x:
@@ -950,15 +1106,17 @@ def _grid_probs_nd(
         iy = np.clip(np.digitize(yd, edges, right=False) - 1, 0, n_cell_bins - 1)
         axis_indices_x.append(ix)
         axis_indices_y.append(iy)
-        shape.append(n_cell_bins)
 
-    flat_x = np.ravel_multi_index(axis_indices_x, dims=tuple(shape), mode="clip")
-    flat_y = np.ravel_multi_index(axis_indices_y, dims=tuple(shape), mode="clip")
-    active_bins = np.unique(np.concatenate([flat_x, flat_y]))
-    min_len = int(np.max(active_bins)) + 1
-
-    p_mass = np.bincount(flat_x, weights=wx, minlength=min_len)[active_bins].astype(np.float64)
-    q_mass = np.bincount(flat_y, weights=wy, minlength=min_len)[active_bins].astype(np.float64)
+    ix_x = np.column_stack(axis_indices_x)
+    ix_y = np.column_stack(axis_indices_y)
+    all_cells = np.vstack([ix_x, ix_y])
+    _, inverse = np.unique(all_cells, axis=0, return_inverse=True)
+    n_x = len(ix_x)
+    cell_x = inverse[:n_x]
+    cell_y = inverse[n_x:]
+    n_active = int(np.max(inverse)) + 1
+    p_mass = np.bincount(cell_x, weights=wx, minlength=n_active).astype(np.float64)
+    q_mass = np.bincount(cell_y, weights=wy, minlength=n_active).astype(np.float64)
 
     p_prob = p_mass + eps
     q_prob = q_mass + eps
@@ -970,6 +1128,7 @@ def _evaluate_combos_with_cache(
     combos: list[MetricKey],
     eval_combo_fn: Callable[[_EvalCache, MetricKey], float],
 ) -> MetricResult:
+    """Evaluate each combination once and preserve deterministic key insertion order."""
     results: MetricResult = {}
     for combo in combos:
         results[combo] = eval_combo_fn(cache, combo)
@@ -986,6 +1145,7 @@ def _ks_with_cache(
     normalize_01: bool,
     verbose: bool = False,
 ) -> MetricResult:
+    """Run weighted KS across univariate keys using a shared evaluation cache."""
     cap = _scale_linear(BASE_CAP_KS, scaling_factor, min_val=500, max_val=200_000, verbose=verbose)
 
     def _eval_combo(c: _EvalCache, combo: MetricKey) -> float:
@@ -1013,7 +1173,14 @@ def kolmogorov_smirnov_test(
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> MetricResult:
-    """Weighted two-sample KS statistic per 1-column/formula combo (0 = highest similarity, 1 = lowest)."""
+    """Compute a weighted two-sample Kolmogorov-Smirnov statistic.
+
+    Supports only univariate keys. ``columns`` may be one existing column/formula
+    or an iterable of them. ``scaling_factor`` bounds the deterministic sample.
+    With ``normalize_01=False``, values are in [0, 1]. With ``normalize_01=True``,
+    values remain [0, 1] with 0 for identical distributions and 1 for maximal separation.
+    Monte Carlo weights are normalized within each sample.
+    """
     combos = _normalize_combinations(columns, verbose=verbose)
     cache = _EvalCache(df_p=df_p, df_q=df_q, verbose=verbose)
     return _ks_with_cache(cache, combos, scaling_factor, normalize_01, verbose=verbose)
@@ -1026,8 +1193,9 @@ def _wasserstein_with_cache(
     normalize_01: bool,
     verbose: bool = False,
 ) -> MetricResult:
+    """Run 1D or standardized-ND weighted Wasserstein computations through a cache."""
     cap_1d = _scale_linear(BASE_CAP_W1_1D, scaling_factor, min_val=500, max_val=150_000, verbose=verbose)
-    cap_nd = _scale_linear(BASE_CAP_W1_ND, scaling_factor, min_val=100, max_val=2_500, verbose=verbose)
+    cap_nd = _scale_linear(BASE_CAP_W1_ND, scaling_factor, min_val=100, max_val=800, verbose=verbose)
 
     def _eval_combo(c: _EvalCache, combo: MetricKey) -> float:
         if len(combo) == 1:
@@ -1046,12 +1214,7 @@ def _wasserstein_with_cache(
             X, Y, wp, wq = c.standardized_nd(combo, cap_nd)
             if len(X) == 0 or len(Y) == 0:
                 return 0.0
-            wp_norm = _normalize_weights(wp)
-            wq_norm = _normalize_weights(wq)
-            dist = cdist(X, Y, metric="euclidean")
-            weighted_cost = dist * np.outer(wp_norm, wq_norm)
-            row_ind, col_ind = linear_sum_assignment(weighted_cost)
-            return float(np.sum(weighted_cost[row_ind, col_ind]) * len(wp_norm))
+            return _weighted_nd_wasserstein(X, Y, wp, wq)
 
         raw = c.get_or_compute_scalar(("w1_nd", combo, cap_nd), _compute_nd)
         return _finalize_dissimilarity_01(raw, normalize_01)
@@ -1067,7 +1230,15 @@ def wasserstein_distance(
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> MetricResult:
-    """Weighted 1st Wasserstein distance; 0 = highest similarity, higher/1 = lower similarity."""
+    """Compute a weighted first-Wasserstein distance.
+
+    Univariate keys use SciPy's exact weighted 1D implementation. Multivariate
+    keys are deterministically sampled and standardized with weighted pooled
+    statistics, then compared using Euclidean optimal transport. Unnormalized
+    output is in raw standardized units for ND input and natural units for 1D
+    input. With ``normalize_01=True``, unbounded raw values are mapped using
+    ``1-exp(-value)``.
+    """
     combos = _normalize_combinations(columns, verbose=verbose)
     cache = _EvalCache(df_p=df_p, df_q=df_q, verbose=verbose)
     return _wasserstein_with_cache(cache, combos, scaling_factor, normalize_01, verbose=verbose)
@@ -1080,6 +1251,7 @@ def _psi_with_cache(
     normalize_01: bool,
     verbose: bool = False,
 ) -> MetricResult:
+    """Run weighted 1D or multidimensional PSI calculations through a cache."""
     n_bins_1d = _scale_linear(DEFAULT_BINS, scaling_factor, min_val=10, max_val=200, verbose=verbose)
     cap_nd = _scale_linear(BASE_CAP_GRID_ND, scaling_factor, min_val=500, max_val=30_000, verbose=verbose)
 
@@ -1130,7 +1302,13 @@ def population_stability_index(
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> MetricResult:
-    """Weighted PSI (df_p baseline vs. df_q target); 0 = highest similarity, higher/1 = lower."""
+    """Compute weighted Population Stability Index for P as baseline and Q as target.
+
+    One-dimensional values use weighted quantile-derived bins shared with both
+    distributions. Multivariate values use a deterministic sample and shared
+    multidimensional bins after weighted standardization. The raw PSI is
+    ``sum((Q-P)*log(Q/P))``; normalized values use ``1-exp(-PSI)``.
+    """
     combos = _normalize_combinations(columns, verbose=verbose)
     cache = _EvalCache(df_p=df_p, df_q=df_q, verbose=verbose)
     return _psi_with_cache(cache, combos, scaling_factor, normalize_01, verbose=verbose)
@@ -1144,6 +1322,7 @@ def _div_or_dist_with_cache(
     normalize_01: bool,
     verbose: bool = False,
 ) -> MetricResult:
+    """Run KL divergence or Jensen-Shannon distance through shared histograms and caches."""
     if metric not in ("kl", "js"):
         msg = f"Unsupported metric {metric!r}."
         _report_bad_input(verbose, msg, "'kl' or 'js'.")
@@ -1202,7 +1381,12 @@ def kl_divergence(
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> MetricResult:
-    """Weighted KL divergence D_KL(P || Q); 0 = highest similarity, higher/1 = lower similarity."""
+    """Compute weighted KL divergence ``D_KL(P || Q)`` after binned weighting.
+
+    Supports univariate and multivariate keys. Histogram probabilities use
+    Monte Carlo weights and epsilon smoothing. ``normalize_01=True`` maps the
+    unbounded raw divergence to ``1-exp(-D_KL)``.
+    """
     combos = _normalize_combinations(columns, verbose=verbose)
     cache = _EvalCache(df_p=df_p, df_q=df_q, verbose=verbose)
     return _div_or_dist_with_cache(cache, combos, "kl", scaling_factor, normalize_01, verbose=verbose)
@@ -1216,7 +1400,12 @@ def js_distance(
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> MetricResult:
-    """Weighted Jensen-Shannon distance; 0 = highest similarity, 1 = lowest similarity."""
+    """Compute the weighted Jensen-Shannon distance.
+
+    Unlike the KL result, JS is bounded by 1 when using natural logarithm
+    normalization. Raw and normalized outputs both describe dissimilarity,
+    with 0 for identical distributions and 1 for maximally separated distributions.
+    """
     combos = _normalize_combinations(columns, verbose=verbose)
     cache = _EvalCache(df_p=df_p, df_q=df_q, verbose=verbose)
     return _div_or_dist_with_cache(cache, combos, "js", scaling_factor, normalize_01, verbose=verbose)
@@ -1229,6 +1418,7 @@ def _energy_with_cache(
     normalize_01: bool,
     verbose: bool = False,
 ) -> MetricResult:
+    """Run weighted standardized-ND energy distance computations through a cache."""
     cap = _scale_linear(BASE_CAP_PAIRWISE_ND, scaling_factor, min_val=150, max_val=4_000, verbose=verbose)
 
     def _eval_combo(c: _EvalCache, combo: MetricKey) -> float:
@@ -1259,7 +1449,12 @@ def energy_distance(
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> MetricResult:
-    """Weighted scale-invariant energy distance; 0 = highest similarity, higher/1 = lower."""
+    """Compute a weighted scale-invariant energy distance.
+
+    Multivariate inputs are sampled and standardized with pooled weighted
+    statistics. The result is ``2 E[d(X,Y)] - E[d(X,X')] - E[d(Y,Y')]``,
+    with diagonal terms excluded. Negative roundoff is reported as 0.
+    """
     combos = _normalize_combinations(columns, verbose=verbose)
     cache = _EvalCache(df_p=df_p, df_q=df_q, verbose=verbose)
     return _energy_with_cache(cache, combos, scaling_factor, normalize_01, verbose=verbose)
@@ -1272,6 +1467,7 @@ def _mmd_squared_with_cache(
     normalize_01: bool,
     verbose: bool = False,
 ) -> MetricResult:
+    """Run weighted standardized-ND RBF MMD computations through a cache."""
     cap = _scale_linear(BASE_CAP_PAIRWISE_ND, scaling_factor, min_val=150, max_val=4_000, verbose=verbose)
 
     def _eval_combo(c: _EvalCache, combo: MetricKey) -> float:
@@ -1307,7 +1503,14 @@ def mmd_squared(
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> MetricResult:
-    """Weighted squared scale-invariant RBF MMD; 0 = highest similarity, higher/1 = lower."""
+    """Compute weighted squared maximum mean discrepancy with an RBF kernel.
+
+    Multivariate inputs are sampled and standardized. The median Euclidean
+    distance in the pooled sample sets the RBF bandwidth. Diagonal kernel
+    terms are excluded from within-distribution estimates; the cross term
+    uses all P-to-Q pairs. With ``normalize_01=True``, the result is mapped
+    through ``1-exp(-value)``.
+    """
     combos = _normalize_combinations(columns, verbose=verbose)
     cache = _EvalCache(df_p=df_p, df_q=df_q, verbose=verbose)
     return _mmd_squared_with_cache(cache, combos, scaling_factor, normalize_01, verbose=verbose)
@@ -1320,6 +1523,7 @@ def _c2st_with_cache(
     normalize_01: bool,
     verbose: bool = False,
 ) -> MetricResult:
+    """Run weighted cross-validation C2ST classification for each combination."""
     cap = _scale_linear(BASE_CAP_C2ST, scaling_factor, min_val=400, max_val=30_000, verbose=verbose)
     n_trees = _scale_linear(BASE_TREES_C2ST, scaling_factor, min_val=5, max_val=120, verbose=verbose)
 
@@ -1327,7 +1531,7 @@ def _c2st_with_cache(
         def _compute_acc() -> float:
             X_p, X_q, wp, wq = c.sample_nd(combo, cap)
             if len(X_p) == 0 or len(X_q) == 0:
-                return 1.0
+                return 0.5
             X = np.vstack([X_p, X_q])
             y = np.concatenate([np.zeros(len(X_p), dtype=int), np.ones(len(X_q), dtype=int)])
             w = np.concatenate([np.maximum(0.0, wp), np.maximum(0.0, wq)])
@@ -1378,7 +1582,13 @@ def c2st(
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> MetricResult:
-    """Weighted stratified k-fold CV Random Forest score; 0 = highest similarity, 1 = lowest."""
+    """Weighted stratified k-fold CV Random Forest score.
+
+    With ``normalize_01=False`` this is the raw cross-validation accuracy (0.5 = no
+    distinguishable difference, 1 = perfect separation). With ``normalize_01=True``
+    it becomes a 0-to-1 dissimilarity: ``0`` means indistinguishable and ``1`` means
+    strongly separable in either direction.
+    """
     combos = _normalize_combinations(columns, verbose=verbose)
     cache = _EvalCache(df_p=df_p, df_q=df_q, verbose=verbose)
     return _c2st_with_cache(cache, combos, scaling_factor, normalize_01, verbose=verbose)
@@ -1403,24 +1613,20 @@ def evaluate_all_metrics(
     df_p: pd.DataFrame,
     df_q: pd.DataFrame,
     columns: ColumnsInput = DEFAULT_COLUMNS,
-    metrics: Iterable[str] | None = None,
+    metrics: Iterable[str] | str | None = None,
     scaling_factor: float = 1.0,
     normalize_01: bool = False,
     verbose: bool = False,
 ) -> dict[str, MetricResult]:
-    """Evaluate all (or selected) metrics across all column/formula combinations with shared cache."""
+    """Evaluate selected metrics across all keys using one shared cache.
+
+    ``metrics=None`` evaluates every registered metric. A metric name string or
+    ordered iterable of names selects a subset. Kolmogorov-Smirnov is applied
+    only to univariate keys; all other metrics support univariate and nested
+    multivariate keys.
+    """
     combos = _normalize_combinations(columns, verbose=verbose)
-    allowed_metrics = sorted(ALL_METRICS.keys())
-    try:
-        selected_names = allowed_metrics if metrics is None else list(dict.fromkeys(metrics))
-        if not selected_names:
-            raise ValueError("metrics must not be empty when provided.")
-        for name in selected_names:
-            if name not in ALL_METRICS:
-                raise ValueError(f"Unknown metric {name!r}.")
-    except Exception as exc:
-        _report_bad_input(verbose, str(exc), f"None (all metrics) or subset of {allowed_metrics}.")
-        raise
+    selected_names = _normalize_metric_names(metrics, verbose=verbose)
 
     cache = _BatchEvalCache(df_p=df_p, df_q=df_q, verbose=verbose)
     outputs: dict[str, MetricResult] = {}
@@ -1439,10 +1645,10 @@ def combine_super_outputs(
     super_outputs: Sequence[dict[str, MetricResult]],
     verbose: bool = False,
 ) -> dict[str, dict[MetricKey, np.ndarray]]:
-    """Combine multiple evaluate_all_metrics outputs into pair-aligned arrays.
+    """Align multiple ``evaluate_all_metrics`` result dictionaries by metric and key.
 
     For each metric and column combination key, returns a 1D float64 array where element ``i``
-    corresponds to ``super_outputs[i]``.
+    corresponds to ``super_outputs[i]``. Missing metric/key entries become ``NaN``.
     """
     allowed_hint = (
         "non-empty sequence of evaluate_all_metrics outputs "
@@ -1503,7 +1709,7 @@ def evaluate_pivots_against_reference(
     pivot_dfs: Iterable[pd.DataFrame],
     reference_df: pd.DataFrame,
     columns: ColumnsInput = DEFAULT_COLUMNS,
-    metrics: Iterable[str] | None = None,
+    metrics: Iterable[str] | str | None = None,
     pivot_as_q: bool = True,
     scaling_factor: float = 1.0,
     normalize_01: bool = False,
@@ -1537,13 +1743,7 @@ def evaluate_pivots_against_reference(
         del first_pivot
 
         combos = _normalize_combinations(columns, verbose=verbose)
-        allowed_metrics = sorted(ALL_METRICS.keys())
-        selected_names = allowed_metrics if metrics is None else list(dict.fromkeys(metrics))
-        if not selected_names:
-            raise ValueError("metrics must not be empty when provided.")
-        for name in selected_names:
-            if name not in ALL_METRICS:
-                raise ValueError(f"Unknown metric {name!r}.")
+        selected_names = _normalize_metric_names(metrics, verbose=verbose)
 
         shared_cache = _SharedRefPivotCache(
             df_p=reference_df,
@@ -1560,7 +1760,7 @@ def evaluate_pivots_against_reference(
                 shared_cache._ref_bounds_1d(combo[0])
             else:
                 for cap_base, max_c in (
-                    (BASE_CAP_W1_ND, 2_500),
+                    (BASE_CAP_W1_ND, 800),
                     (BASE_CAP_GRID_ND, 30_000),
                     (BASE_CAP_PAIRWISE_ND, 4_000),
                 ):
@@ -1624,6 +1824,7 @@ def smooth_elbow(
     """
 
     def _emit_warning(reason: str, hint: str) -> None:
+        """Print a contextual elbow warning only when warning mode is enabled."""
         if warn:
             print(f"[Elbow Warning] {reason}\n  Hint: {hint}", file=sys.stderr)
 
@@ -1785,51 +1986,3 @@ def smooth_elbow(
         plt.show()
 
     return optimal_x
-
-# %%
-# Example data with bumps/noise
-# n_fit = np.array([100, 300, 500, 1000, 2000, 3000, 5000, 7000, 10000, 15000, 20000])
-# metric = np.array([5.2, 4.8, 3.1, 2.9, 1.6, 1.9, 0.9, 1.1, 0.6, 0.58, 0.57])
-# print(smooth_elbow(x_array=n_fit, y_array=metric, plot=True))
-
-# %%
-
-# import numpy as np
-# import pandas as pd
-
-
-# def _make_sample_df(
-#     n_rows: int,
-#     seed: int,
-#     x_shift: float = 0.0,
-#     ekin_scale: float = 1.0,
-#     include_literal_math_col: bool = True,
-# ) -> pd.DataFrame:
-#     rng = np.random.default_rng(seed)
-#     x = rng.normal(loc=x_shift, scale=1.0, size=n_rows)
-#     y = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     z = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     ux = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     uy = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     uz = rng.normal(loc=0.0, scale=1.0, size=n_rows)
-#     ekin = np.abs(rng.normal(loc=4.0, scale=1.5, size=n_rows)) * ekin_scale + 0.1
-#     weight = rng.uniform(0.5, 2.0, size=n_rows)
-
-#     data: dict[str, np.ndarray] = {
-#         "ekin": ekin,
-#         "x": x,
-#         "y": y,
-#         "z": z,
-#         "ux": ux,
-#         "uy": uy,
-#         "uz": uz,
-#         "weight": weight,
-#     }
-#     if include_literal_math_col:
-#         # Literal column name containing math symbols; _EvalCache checks direct columns first.
-#         data["x*z"] = x * z + 100.0
-#     return pd.DataFrame(data)
-
-
-#%%
-# %%
