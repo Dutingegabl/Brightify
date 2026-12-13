@@ -499,7 +499,7 @@ def iter_dfs_from_mcpl(
 
 
 # ----- 2. -----
-def write_df_to_mcpl(
+def write_mcpl(
     data: pd.DataFrame,
     mcpl_file_path,
     double_prec: bool = False,
@@ -542,6 +542,16 @@ def write_df_to_mcpl(
             write_data[col] = None
     # call the write_mcpl method using the process_func wrapper to avoid kernel crash and see reasons for failure (e.g. bad columns, negative energy etc.)
     process_func(kds.write_mcpl, filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
+
+
+def write_df_to_mcpl(
+    data: pd.DataFrame,
+    mcpl_file_path,
+    double_prec: bool = False,
+    force: bool = False,
+) -> None:
+    """Compatibility wrapper for :func:`write_mcpl`."""
+    return write_mcpl(data, mcpl_file_path, double_prec=double_prec, force=force)
 
 
 # ----- 3. -----
