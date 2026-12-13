@@ -51,7 +51,6 @@ _FIT_OUTPUT_PARAMETERS = {
     "bw",
     "kernel",
 }
-_UNSET = object()
 _UNSERIALIZABLE_KEY = "__brightify_unserializable__"
 
 
@@ -106,10 +105,23 @@ def _fit_worker(mcpl_file_path, xml_file_path, bw_file_path, fit_parameters):
     )
 
 
-class Run:
+class _Start:
+    """Expose instance execution and class-level resume through ``start``."""
+
+    def __get__(self, instance, owner):
+        if instance is None:
+
+            def resume(info_file_path, workers=1):
+                return owner.from_run_info(info_file_path).start(workers=workers)
+
+            return resume
+        return instance._start
+
+
+class KDSRunner:
     """Fit and compare a configurable bandwidth-method/kernel/sample-size sweep.
 
-    The instance keeps the resolved MCPL input path. ``execute`` records run
+    The instance keeps the resolved MCPL input path. ``start`` records run
     metadata, checks the available particle count, fits each configured
     combination using a seeded randomized input, resamples each model to the
     full input count, and compares those resamples against the original input.
@@ -124,8 +136,14 @@ class Run:
         name=None,
         bandwidth_methods=None,
         kernels=None,
-        workers=1,
         subsample_seed=42,
+        columns=DEFAULT_COMPARISON_COLUMNS,
+        metrics=None,
+        scaling_factor=1.0,
+        normalize_01=False,
+        pivot_as_q=True,
+        rng=42,
+        verbose=False,
     ):
         """Create a run without reading or fitting the input.
 
@@ -134,7 +152,7 @@ class Run:
         reference_mcpl : str or pathlib.Path
             Path to the MCPL input file. DataFrame inputs are not supported.
             The path is expanded and resolved; file existence is checked by
-            :meth:`execute`.
+            :meth:`start`.
         run_dir : str or pathlib.Path
             Directory for generated fit models, bandwidth files, randomized fit
             input, and resampled MCPL files. A new run refuses existing outputs;
@@ -157,13 +175,12 @@ class Run:
             auto is available only when explicitly selected.
         kernels : iterable of str, optional
             Kernels to evaluate. Defaults to ``("epa", "gaussian", "box")``.
-        workers : int, default 1
-            Number of concurrent KDSource fitting processes. The initial fit
-            creates the shared model; independent method/sample-size groups
-            are then fitted in parallel.
         subsample_seed : int, default 42
             Seed used to create the randomized, repeatable particle ordering
             from which each requested fit size is selected.
+        columns, metrics, scaling_factor, normalize_01, pivot_as_q, rng, verbose
+            Options forwarded to
+            :func:`data_comparison.evaluate_pivots_against_reference`.
 
         Raises
         ------
@@ -194,23 +211,28 @@ class Run:
             "kernels",
             _KERNELS,
         )
-        if isinstance(workers, bool) or not isinstance(workers, Integral) or workers < 1:
-            raise ValueError("workers must be a positive integer")
         if (
             isinstance(subsample_seed, bool)
             or not isinstance(subsample_seed, Integral)
             or subsample_seed < 0
         ):
             raise ValueError("subsample_seed must be a non-negative integer")
-        self.workers = int(workers)
         self.subsample_seed = int(subsample_seed)
         self.fit_parameters = dict(fit_parameters or {})
+        self.comparison = {
+            "columns": columns,
+            "metrics": metrics,
+            "scaling_factor": scaling_factor,
+            "normalize_01": normalize_01,
+            "pivot_as_q": pivot_as_q,
+            "rng": rng,
+            "verbose": verbose,
+        }
         self.name = name or self.run_dir.name or "run"
         self.result = None
         self._run_info_path = self.run_dir / "run_info.json"
         self._run_info = None
         self._resume_model_path = None
-        self._stored_comparison = None
 
         reserved = _FIT_OUTPUT_PARAMETERS.intersection(self.fit_parameters)
         if reserved:
@@ -224,12 +246,15 @@ class Run:
     def from_run_info(cls, run_dir):
         """Restore a run configuration from its ``run_info.json`` file.
 
+        ``run_dir`` may be either the run directory or the info file itself.
         Non-JSON fit parameters that are represented by a saved KDSource model
         are recovered from that model's PList and geometry. Other unsupported
         objects cannot be reconstructed from JSON alone and raise ``ValueError``.
         """
-        run_dir = Path(run_dir).expanduser().resolve()
-        info_path = run_dir / "run_info.json"
+        info_path = Path(run_dir).expanduser().resolve()
+        if info_path.is_dir():
+            info_path = info_path / "run_info.json"
+        run_dir = info_path.parent
         with info_path.open("r", encoding="utf-8") as stream:
             run_info = json.load(stream)
         parameters = run_info.get("parameters", {})
@@ -276,6 +301,19 @@ class Run:
                     del fit_parameters[key]
 
         comparison = dict(parameters.get("comparison", {}))
+        comparison_defaults = {
+            "columns": DEFAULT_COMPARISON_COLUMNS,
+            "metrics": None,
+            "scaling_factor": 1.0,
+            "normalize_01": False,
+            "pivot_as_q": True,
+            "rng": 42,
+            "verbose": False,
+        }
+        comparison_options = {
+            key: comparison.get(key, default)
+            for key, default in comparison_defaults.items()
+        }
         instance = cls(
             reference_mcpl=input_parameters["path"],
             run_dir=run_dir,
@@ -286,12 +324,11 @@ class Run:
                 "bandwidth_methods", DEFAULT_BANDWIDTH_METHODS
             ),
             kernels=parameters.get("kernels", DEFAULT_KERNELS),
-            workers=parameters.get("workers", 1),
             subsample_seed=parameters.get("subsample_seed", 42),
+            **comparison_options
         )
         instance._run_info = run_info
         instance._resume_model_path = template_path
-        instance._stored_comparison = comparison
         return instance
 
     @staticmethod
@@ -441,51 +478,30 @@ class Run:
         temporary_path.replace(output_path)
         return output_path
 
-    def execute(
-        self,
-        columns=_UNSET,
-        metrics=_UNSET,
-        scaling_factor=_UNSET,
-        normalize_01=_UNSET,
-        pivot_as_q=_UNSET,
-        rng=_UNSET,
-        verbose=_UNSET,
-    ):
-        """Execute or resume the configured sweep.
+    start = _Start()
 
-        An existing ``run_info.json`` is treated as a resumable run. Use
-        :meth:`from_run_info` to reconstruct its configuration without
-        repeating constructor arguments. Omitted comparison arguments retain
-        their saved values during resume.
+    def _start(self, workers=1):
+        """Start or resume the configured sweep using ``workers`` processes.
+
+        For class-level resume, call ``KDSRunner.start(info_file_path)``.
 
         Raises
         ------
         RuntimeError
-            If the run was already executed.
+            If the runner was already started.
         ValueError
-            If an existing run uses a different configuration.
+            If the worker count is invalid or an existing run differs.
         """
         if self.result is not None:
-            raise RuntimeError("This Run has already been executed")
+            raise RuntimeError("This KDSRunner has already been started")
+        if (
+            isinstance(workers, bool)
+            or not isinstance(workers, Integral)
+            or workers < 1
+        ):
+            raise ValueError("workers must be a positive integer")
+        self.workers = int(workers)
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        comparison_names = (
-            "columns",
-            "metrics",
-            "scaling_factor",
-            "normalize_01",
-            "pivot_as_q",
-            "rng",
-            "verbose",
-        )
-        supplied = dict(zip(comparison_names, (
-            columns,
-            metrics,
-            scaling_factor,
-            normalize_01,
-            pivot_as_q,
-            rng,
-            verbose,
-        )))
         is_resuming = self._run_info_path.exists()
 
         if is_resuming:
@@ -493,75 +509,34 @@ class Run:
                 with self._run_info_path.open("r", encoding="utf-8") as stream:
                     self._run_info = json.load(stream)
             parameters = self._run_info.get("parameters", {})
-            if self._stored_comparison is None:
-                current = {
-                    "name": self.name,
-                    "run_dir": str(self.run_dir),
-                    "input": {"type": "mcpl", "path": str(self.reference_mcpl)},
-                    "sample_sizes": self.sample_sizes,
-                    "bandwidth_methods": self.bandwidth_methods,
-                    "kernels": self.kernels,
-                    "fit_parameters": self.fit_parameters,
-                    "workers": self.workers,
-                    "subsample_seed": self.subsample_seed,
-                }
-                saved = {
-                    key: parameters.get(key)
-                    for key in current
-                }
-                if json.dumps(_json_safe(current), sort_keys=True) != json.dumps(
-                    _json_safe(saved), sort_keys=True
-                ):
-                    raise ValueError(
-                        "Existing run configuration differs; use "
-                        "Run.from_run_info(run_dir) to resume it"
-                    )
+            current = {
+                "name": self.name,
+                "run_dir": str(self.run_dir),
+                "input": {"type": "mcpl", "path": str(self.reference_mcpl)},
+                "sample_sizes": self.sample_sizes,
+                "bandwidth_methods": self.bandwidth_methods,
+                "kernels": self.kernels,
+                "fit_parameters": self.fit_parameters,
+                "subsample_seed": self.subsample_seed,
+                "comparison": self.comparison,
+            }
+            saved = {key: parameters.get(key) for key in current}
+            if json.dumps(_json_safe(current), sort_keys=True) != json.dumps(
+                _json_safe(saved), sort_keys=True
+            ):
+                raise ValueError(
+                    "Existing run configuration differs; use "
+                    "KDSRunner.start(info_file_path) to resume it"
+                )
 
-            saved_comparison = dict(
-                self._stored_comparison
-                if self._stored_comparison is not None
-                else parameters.get("comparison", {})
-            )
-            effective = {}
-            for name in comparison_names:
-                value = supplied[name]
-                if value is _UNSET:
-                    effective[name] = saved_comparison.get(
-                        name,
-                        DEFAULT_COMPARISON_COLUMNS if name == "columns" else None,
-                    )
-                else:
-                    if name in saved_comparison and json.dumps(
-                        _json_safe(value), sort_keys=True
-                    ) != json.dumps(_json_safe(saved_comparison[name]), sort_keys=True):
-                        raise ValueError(
-                            "Cannot change '{}' when resuming a run".format(name)
-                        )
-                    effective[name] = value
-            self._stored_comparison = saved_comparison
+            effective = self.comparison
+            self._run_info["parameters"]["workers"] = self.workers
             self._run_info["status"] = "in_progress"
             self._run_info.pop("error", None)
             self._run_info["resumed_at"] = datetime.now(timezone.utc).isoformat()
             self._save_run_info()
         else:
-            effective = {
-                name: (
-                    DEFAULT_COMPARISON_COLUMNS
-                    if name == "columns" and supplied[name] is _UNSET
-                    else None
-                    if name == "metrics" and supplied[name] is _UNSET
-                    else 1.0
-                    if name == "scaling_factor" and supplied[name] is _UNSET
-                    else False
-                    if name in ("normalize_01", "verbose") and supplied[name] is _UNSET
-                    else True
-                    if name == "pivot_as_q" and supplied[name] is _UNSET
-                    else 42
-                    if name == "rng" and supplied[name] is _UNSET
-                    else supplied[name]
-                )
-                for name in comparison_names
-            }
+            effective = self.comparison
             self._run_info = {
                 "status": "in_progress",
                 "started_at": datetime.now(timezone.utc).isoformat(),
@@ -589,7 +564,6 @@ class Run:
                     "evaluations": {},
                 },
             }
-            self._stored_comparison = effective
             self._save_run_info(initial=True)
 
         try:
@@ -655,9 +629,6 @@ class Run:
             side of directional comparisons.
         rng : int or None, default 42
             Random seed passed to each resampling operation.
-        workers : int, configured on the ``Run``
-            Number of concurrent fit processes. Resampling and comparisons
-            remain coordinated by the parent process.
         verbose : bool, default False
             Verbosity setting passed to the comparison function. Run progress
             messages are printed regardless of this setting.
@@ -686,7 +657,7 @@ class Run:
             comparison functions are propagated.
         """
         if self.result is not None:
-            raise RuntimeError("This Run has already been executed")
+            raise RuntimeError("This KDSRunner has already been started")
         if not self.reference_mcpl.is_file():
             raise FileNotFoundError(
                 "Reference MCPL file not found: {}".format(self.reference_mcpl)
@@ -1041,5 +1012,5 @@ __all__ = [
     "DEFAULT_COMPARISON_COLUMNS",
     "DEFAULT_BANDWIDTH_METHODS",
     "DEFAULT_KERNELS",
-    "Run",
+    "KDSRunner",
 ]
