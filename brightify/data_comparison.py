@@ -14,11 +14,13 @@ mapping from column/formula combinations to scalar scores.
 """
 
 import ast
-from collections.abc import Callable, Iterable, Sequence
+import csv
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 from itertools import chain
 import math
+from pathlib import Path
 import re
 import sys
 import matplotlib.pyplot as plt
@@ -70,6 +72,53 @@ def _report_bad_input(verbose: bool, message: str, allowed_hint: str) -> None:
     """Print a concise input-error diagnostic only when verbose diagnostics are enabled."""
     if verbose:
         print(f"[Input Error] {message}\n  Allowed: {allowed_hint}", file=sys.stderr)
+
+
+def _log_comparison_progress(verbose: bool, message: str) -> None:
+    if verbose:
+        print(f"[Comparison] {message}", flush=True)
+
+
+def _csv_cell(value: object) -> str:
+    return "" if value is None else str(value)
+
+
+def _load_csv_comparison_keys(
+    csv_path: Path,
+    fieldnames: list[str],
+    key_fields: list[str],
+) -> tuple[set[tuple[str, ...]], bool]:
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return set(), True
+
+    existing_keys: set[tuple[str, ...]] = set()
+    with csv_path.open("r", newline="", encoding="utf-8") as csv_file:
+        reader = csv.DictReader(csv_file)
+        if reader.fieldnames != fieldnames:
+            raise ValueError(
+                f"Comparison CSV columns must be {fieldnames!r}; "
+                f"found {reader.fieldnames!r}."
+            )
+        for line_number, row in enumerate(reader, start=2):
+            if any(row.get(field) is None for field in fieldnames):
+                raise ValueError(
+                    f"Comparison CSV has an incomplete row at line {line_number}."
+                )
+            existing_keys.add(tuple(row[field] for field in key_fields))
+    return existing_keys, False
+
+
+def _comparison_csv_key(
+    metadata: Mapping[str, object],
+    metadata_fields: Sequence[str],
+    metric_name: str,
+    combo: MetricKey,
+) -> tuple[str, ...]:
+    return (
+        *(_csv_cell(metadata[field]) for field in metadata_fields),
+        metric_name,
+        " | ".join(combo),
+    )
 
 
 # Safe Formula Evaluation
@@ -1127,10 +1176,17 @@ def _evaluate_combos_with_cache(
     cache: _EvalCache,
     combos: list[MetricKey],
     eval_combo_fn: Callable[[_EvalCache, MetricKey], float],
+    metric_name: str,
+    verbose: bool = False,
 ) -> MetricResult:
-    """Evaluate each combination once and preserve deterministic key insertion order."""
+    """Evaluate each combination once, reporting progress when requested."""
     results: MetricResult = {}
-    for combo in combos:
+    for combo_index, combo in enumerate(combos, start=1):
+        _log_comparison_progress(
+            verbose,
+            f"{metric_name}: comparing combination {combo_index}/{len(combos)} "
+            f"{combo!r}.",
+        )
         results[combo] = eval_combo_fn(cache, combo)
     return results
 
@@ -1162,7 +1218,9 @@ def _ks_with_cache(
         raw = c.get_or_compute_scalar(("ks", col, cap), _compute_raw)
         return _finalize_dissimilarity_01(raw, normalize_01, bounded_max=1.0)
 
-    return _evaluate_combos_with_cache(cache, combos, _eval_combo)
+    return _evaluate_combos_with_cache(
+        cache, combos, _eval_combo, "kolmogorov_smirnov_test", verbose
+    )
 
 
 def kolmogorov_smirnov_test(
@@ -1219,7 +1277,9 @@ def _wasserstein_with_cache(
         raw = c.get_or_compute_scalar(("w1_nd", combo, cap_nd), _compute_nd)
         return _finalize_dissimilarity_01(raw, normalize_01)
 
-    return _evaluate_combos_with_cache(cache, combos, _eval_combo)
+    return _evaluate_combos_with_cache(
+        cache, combos, _eval_combo, "wasserstein_distance", verbose
+    )
 
 
 def wasserstein_distance(
@@ -1291,7 +1351,9 @@ def _psi_with_cache(
         raw = c.get_or_compute_scalar(("psi_nd", combo, cap_nd, bins_nd), _compute_nd)
         return _finalize_dissimilarity_01(raw, normalize_01)
 
-    return _evaluate_combos_with_cache(cache, combos, _eval_combo)
+    return _evaluate_combos_with_cache(
+        cache, combos, _eval_combo, "population_stability_index", verbose
+    )
 
 
 def population_stability_index(
@@ -1370,7 +1432,10 @@ def _div_or_dist_with_cache(
         raw = c.get_or_compute_scalar((f"{metric}_nd", combo, cap_nd, bins_nd), _compute_nd)
         return _finalize_dissimilarity_01(raw, normalize_01, bounded_max=bounded_max)
 
-    return _evaluate_combos_with_cache(cache, combos, _eval_combo)
+    metric_name = "kl_divergence" if metric == "kl" else "js_distance"
+    return _evaluate_combos_with_cache(
+        cache, combos, _eval_combo, metric_name, verbose
+    )
 
 
 def kl_divergence(
@@ -1438,7 +1503,9 @@ def _energy_with_cache(
         raw = c.get_or_compute_scalar(("energy", combo, cap), _compute_raw)
         return _finalize_dissimilarity_01(raw, normalize_01)
 
-    return _evaluate_combos_with_cache(cache, combos, _eval_combo)
+    return _evaluate_combos_with_cache(
+        cache, combos, _eval_combo, "energy_distance", verbose
+    )
 
 
 def energy_distance(
@@ -1492,7 +1559,9 @@ def _mmd_squared_with_cache(
         raw = c.get_or_compute_scalar(("mmd2", combo, cap), _compute_raw)
         return _finalize_dissimilarity_01(raw, normalize_01)
 
-    return _evaluate_combos_with_cache(cache, combos, _eval_combo)
+    return _evaluate_combos_with_cache(
+        cache, combos, _eval_combo, "mmd_squared", verbose
+    )
 
 
 def mmd_squared(
@@ -1571,7 +1640,9 @@ def _c2st_with_cache(
             return _clamp_01(2.0 * abs(acc - 0.5))
         return _clamp_01(acc)
 
-    return _evaluate_combos_with_cache(cache, combos, _eval_combo)
+    return _evaluate_combos_with_cache(
+        cache, combos, _eval_combo, "c2st", verbose
+    )
 
 
 def c2st(
@@ -1714,27 +1785,135 @@ def evaluate_pivots_against_reference(
     scaling_factor: float = 1.0,
     normalize_01: bool = False,
     verbose: bool = False,
-) -> dict[str, dict[MetricKey, np.ndarray]]:
+    csv_path: str | Path | None = None,
+    csv_metadata: Iterable[Mapping[str, object]] | None = None,
+) -> dict[str, dict[MetricKey, np.ndarray]] | None:
     """Evaluate ordered pivot DataFrames against one reference DataFrame.
 
-    Returns ``interlaced_metrics`` where ``interlaced_metrics[metric][combo][i]``
-    is the score for the ``i``-th pivot DataFrame compared against ``reference_df``
-    using a consistent reference-anchored scale across all pivots and combinations.
+    Without ``csv_path``, returns ``interlaced_metrics`` where
+    ``interlaced_metrics[metric][combo][i]`` is the score for the ``i``-th
+    pivot compared against ``reference_df``.
+
+    With ``csv_path``, ``csv_metadata`` must provide one mapping per pivot.
+    Results are appended and flushed after each pivot/metric, and rows already
+    present for the same metadata, metric, and column combination are skipped.
+    This mode returns ``None`` instead of retaining the combined outputs.
+
     Pivots are consumed one at a time. Reference data supplies shared
     multivariate scalers and non-constant 1D bounds; constant reference
     columns fall back to bounds computed from each reference/pivot pair.
     ``pivot_as_q`` controls whether each comparison is reference-versus-pivot
     or pivot-versus-reference, so directional metrics can differ by setting.
+    When ``verbose=True``, progress is printed for each pivot, metric, and
+    column combination as it is evaluated.
     """
     allowed_hint = (
         "non-empty iterable of non-empty DataFrames for pivot_dfs, a non-empty DataFrame for "
         "reference_df, valid columns/formulas, and optional subset of metric names."
     )
+    csv_file = None
     try:
         if isinstance(pivot_dfs, (str, bytes)) or not isinstance(pivot_dfs, Iterable):
             raise ValueError("pivot_dfs must be a non-empty iterable of DataFrames.")
 
         pivot_iter = iter(pivot_dfs)
+        combos = _normalize_combinations(columns, verbose=verbose)
+        selected_names = _normalize_metric_names(metrics, verbose=verbose)
+
+        if csv_path is None:
+            if csv_metadata is not None:
+                raise ValueError("csv_metadata requires csv_path.")
+            metadata_by_pivot: list[dict[str, object]] = []
+            metadata_fields: list[str] = []
+            csv_writer = None
+            existing_csv_keys: set[tuple[str, ...]] = set()
+        else:
+            if csv_metadata is None or isinstance(csv_metadata, Mapping):
+                raise ValueError(
+                    "When csv_path is provided, csv_metadata must contain one "
+                    "metadata mapping per pivot."
+                )
+            metadata_by_pivot = []
+            for metadata in csv_metadata:
+                if not isinstance(metadata, Mapping):
+                    raise TypeError("Each csv_metadata entry must be a mapping.")
+                metadata_by_pivot.append(dict(metadata))
+            if not metadata_by_pivot:
+                raise ValueError("csv_metadata must not be empty when csv_path is provided.")
+
+            metadata_fields = list(metadata_by_pivot[0])
+            if any(
+                not isinstance(name, str) or not name.strip()
+                for name in metadata_fields
+            ):
+                raise ValueError("CSV metadata field names must be non-empty strings.")
+            reserved_fields = {"metric", "columns", "score"}
+            if reserved_fields.intersection(metadata_fields):
+                raise ValueError(
+                    f"CSV metadata field names must not use reserved names: "
+                    f"{sorted(reserved_fields)!r}."
+                )
+            if any(set(metadata) != set(metadata_fields) for metadata in metadata_by_pivot):
+                raise ValueError(
+                    "Every csv_metadata mapping must have the same field names."
+                )
+            metadata_keys = [
+                tuple(_csv_cell(metadata[field]) for field in metadata_fields)
+                for metadata in metadata_by_pivot
+            ]
+            if len(set(metadata_keys)) != len(metadata_keys):
+                raise ValueError(
+                    "csv_metadata must uniquely identify each pivot so results "
+                    "can be resumed."
+                )
+
+            csv_path = Path(csv_path)
+            fieldnames = [*metadata_fields, "metric", "columns", "score"]
+            key_fields = [*metadata_fields, "metric", "columns"]
+            existing_csv_keys, write_header = _load_csv_comparison_keys(
+                csv_path,
+                fieldnames,
+                key_fields,
+            )
+            csv_file = csv_path.open("a", newline="", encoding="utf-8")
+            csv_writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+            if write_header:
+                csv_writer.writeheader()
+                csv_file.flush()
+
+        combos_to_prepare: list[MetricKey] = []
+        seen_combos_to_prepare: set[MetricKey] = set()
+        metadata_to_scan = (
+            metadata_by_pivot if csv_writer is not None else ({},)
+        )
+        for pivot_metadata in metadata_to_scan:
+            for name in selected_names:
+                target_combos = (
+                    [combo for combo in combos if len(combo) == 1]
+                    if name == "kolmogorov_smirnov_test"
+                    else combos
+                )
+                if csv_writer is not None:
+                    target_combos = [
+                        combo
+                        for combo in target_combos
+                        if _comparison_csv_key(
+                            pivot_metadata, metadata_fields, name, combo
+                        )
+                        not in existing_csv_keys
+                    ]
+                for combo in target_combos:
+                    if combo not in seen_combos_to_prepare:
+                        seen_combos_to_prepare.add(combo)
+                        combos_to_prepare.append(combo)
+
+        if csv_writer is not None and not combos_to_prepare:
+            _log_comparison_progress(
+                verbose,
+                "All requested pivot, metric, and column results already exist.",
+            )
+            return None
+
         try:
             first_pivot = next(pivot_iter)
         except StopIteration:
@@ -1742,8 +1921,11 @@ def evaluate_pivots_against_reference(
         pivot_iter = chain((first_pivot,), pivot_iter)
         del first_pivot
 
-        combos = _normalize_combinations(columns, verbose=verbose)
-        selected_names = _normalize_metric_names(metrics, verbose=verbose)
+        _log_comparison_progress(
+            verbose,
+            f"Starting {len(selected_names)} metric(s) across {len(combos)} "
+            f"column combination(s); reference has {len(reference_df)} rows.",
+        )
 
         shared_cache = _SharedRefPivotCache(
             df_p=reference_df,
@@ -1754,7 +1936,7 @@ def evaluate_pivots_against_reference(
         )
         shared_cache.bind_reference()
         # Pre-fit reference bounds and reference scalers once for all pivots & combinations
-        for combo in combos:
+        for combo in combos_to_prepare:
             if len(combo) == 1:
                 shared_cache._ref_series_1d(combo[0])
                 shared_cache._ref_bounds_1d(combo[0])
@@ -1768,29 +1950,124 @@ def evaluate_pivots_against_reference(
                     shared_cache._ref_scaler_nd(combo, cap_val)
 
         per_pivot_outputs: list[dict[str, MetricResult]] = []
-        for piv_df in pivot_iter:
+        metadata_iterator = iter(metadata_by_pivot) if csv_writer is not None else None
+        for pivot_index, piv_df in enumerate(pivot_iter, start=1):
+            if metadata_iterator is not None:
+                try:
+                    pivot_metadata = next(metadata_iterator)
+                except StopIteration as exc:
+                    raise ValueError(
+                        "csv_metadata has fewer entries than pivot_dfs."
+                    ) from exc
+            else:
+                pivot_metadata = {}
+
+            _log_comparison_progress(
+                verbose,
+                f"Pivot {pivot_index}: comparing {len(piv_df)} rows against "
+                f"the reference.",
+            )
             view_cache = shared_cache.for_pivot(piv_df)
-            view_cache.preload_combinations(combos)
-            piv_res: dict[str, MetricResult] = {}
+            target_combos_by_metric: dict[str, list[MetricKey]] = {}
+            pivot_combos: list[MetricKey] = []
+            seen_pivot_combos: set[MetricKey] = set()
             for name in selected_names:
-                runner = ALL_METRICS[name]
                 target_combos = (
                     [combo for combo in combos if len(combo) == 1]
                     if name == "kolmogorov_smirnov_test"
                     else combos
                 )
-                piv_res[name] = runner(
+                if csv_writer is not None:
+                    target_combos = [
+                        combo
+                        for combo in target_combos
+                        if _comparison_csv_key(
+                            pivot_metadata, metadata_fields, name, combo
+                        )
+                        not in existing_csv_keys
+                    ]
+                target_combos_by_metric[name] = target_combos
+                for combo in target_combos:
+                    if combo not in seen_pivot_combos:
+                        seen_pivot_combos.add(combo)
+                        pivot_combos.append(combo)
+            if pivot_combos:
+                view_cache.preload_combinations(pivot_combos)
+
+            piv_res: dict[str, MetricResult] = {}
+            for name in selected_names:
+                runner = ALL_METRICS[name]
+                target_combos = target_combos_by_metric[name]
+                if not target_combos:
+                    _log_comparison_progress(
+                        verbose,
+                        f"Pivot {pivot_index}: skipping {name}; results already exist.",
+                    )
+                    piv_res[name] = {}
+                    continue
+                _log_comparison_progress(
+                    verbose,
+                    f"Pivot {pivot_index}: starting {name} for "
+                    f"{len(target_combos)} combination(s).",
+                )
+                metric_results = runner(
                     view_cache, target_combos, scaling_factor, normalize_01, verbose
                 )
-            per_pivot_outputs.append(piv_res)
+                piv_res[name] = metric_results
+                if csv_writer is not None:
+                    rows = [
+                        {
+                            **pivot_metadata,
+                            "metric": name,
+                            "columns": " | ".join(combo),
+                            "score": score,
+                        }
+                        for combo, score in metric_results.items()
+                    ]
+                    if rows:
+                        csv_writer.writerows(rows)
+                        csv_file.flush()
+                        existing_csv_keys.update(
+                            _comparison_csv_key(
+                                pivot_metadata, metadata_fields, name, combo
+                            )
+                            for combo in metric_results
+                        )
+                        _log_comparison_progress(
+                            verbose,
+                            f"Pivot {pivot_index}: wrote {len(rows)} {name} "
+                            f"result(s) to {csv_path}.",
+                        )
+                _log_comparison_progress(
+                    verbose,
+                    f"Pivot {pivot_index}: finished {name}.",
+                )
+            if csv_writer is None:
+                per_pivot_outputs.append(piv_res)
+            _log_comparison_progress(
+                verbose,
+                f"Pivot {pivot_index}: all metrics complete.",
+            )
 
+        if metadata_iterator is not None and next(metadata_iterator, None) is not None:
+            raise ValueError("csv_metadata has more entries than pivot_dfs.")
+
+        if csv_writer is not None:
+            _log_comparison_progress(verbose, f"CSV results saved to {csv_path}.")
+            return None
+
+        _log_comparison_progress(verbose, "Aligning metric results across pivots.")
         interlaced = combine_super_outputs(
             per_pivot_outputs, verbose=verbose
         )
+        _log_comparison_progress(verbose, "Comparison complete.")
         return interlaced
     except Exception as exc:
         _report_bad_input(verbose, str(exc), allowed_hint)
         raise
+    finally:
+        if csv_file is not None:
+            csv_file.close()
 
 
 # OTHER

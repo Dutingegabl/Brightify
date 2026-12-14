@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import csv
+from itertools import combinations
 from numbers import Integral
 from pathlib import Path
 
 from brightify import data_augmentation
 from brightify import data_comparison
 
+
+# ---------- BEGIN OF USER INPUT ------------------------------------------
 
 # ---------------------------------------------------------------------------
 # I/O configuration
@@ -17,11 +19,6 @@ from brightify import data_comparison
 # Output folder
 OUTPUT_DIRECTORY = Path("./subsample_sweep")
 RESULTS_FILENAME = "comparison_results.csv"
-
-# Existing subsamples, fit files, resamples, and comparison results are skipped
-# or retained when False; True regenerates/replaces outputs in every stage.
-OVERWRITE_OUTPUTS = False
-
 
 # INPUT FILE
 INPUT_MCPL_PATH = Path("./examples/uniform/output.mcpl.gz")
@@ -62,9 +59,9 @@ INPUT_GEOMETRY = None
 INPUT_IMPORTANCE = None
 INPUT_SCALING = None
 
-# ---------------
+# ---------------------------------------------------------------------------
 # SWEEP PARAMETERS:
-# ---------------
+# ---------------------------------------------------------------------------
 
 # Each requested size is sampled without replacement from the input.
 SUBSAMPLE_SIZES = [1_001, 1_002]
@@ -88,15 +85,23 @@ FIT_OVERRIDES: dict[tuple[int, str, str], dict[str, object]] = {
     # },
 }
 
-
+# ---------------------------------------------------------------------------
 # Comparison parameters:
+# ---------------------------------------------------------------------------
 
 # Parameters forwarded to data_comparison.evaluate_pivots_against_reference.
 COMPARISON_COLUMNS = ["ekin", "x", "y", "z", "ux", "uy", "uz"]
+# All pairs of COMPARISON_COLUMNS and these extra columns are evaluated.
+# Entries may be column names or supported math expressions.
+COMPARISON_EXTRA_COLUMNS: list[str] = []
+# Optional additional multi-column combinations, e.g. [("x", "y", "z")].
+COMPARISON_EXTRA_COMBINATIONS: list[tuple[str, ...]] = []
 COMPARISON_METRICS = None  # None selects every registered metric.
 COMPARISON_SCALING_FACTOR = 1.0
 COMPARISON_NORMALIZE_01 = False
-COMPARISON_VERBOSE = True
+COMPARISON_VERBOSE = True  # Enable data_comparison diagnostics.
+
+# ---------- END OF USER INPUT --------------------------------------------
 
 
 def _log(stage: str, message: str) -> None:
@@ -117,6 +122,34 @@ def _input_filters() -> dict[str, tuple[float | None, float | None] | None]:
 
 def _model_name(size: int, method: str, kernel: str) -> str:
     return f"n{size}_{method}_{kernel}"
+
+
+def _comparison_combinations() -> list[tuple[str, ...]]:
+    columns = list(dict.fromkeys([*COMPARISON_COLUMNS, *COMPARISON_EXTRA_COLUMNS]))
+    requested_combinations = [(column,) for column in columns]
+    requested_combinations.extend(combinations(columns, 2))
+    requested_combinations.extend(COMPARISON_EXTRA_COMBINATIONS)
+    return data_comparison._normalize_combinations(
+        requested_combinations,
+        verbose=COMPARISON_VERBOSE,
+    )
+
+
+def _validate_comparison_combinations(
+    comparison_combinations: list[tuple[str, ...]],
+    available_columns: set[str],
+) -> None:
+    for combination in comparison_combinations:
+        for expression in combination:
+            if expression in available_columns:
+                continue
+            referenced_columns = data_comparison._extract_formula_names(expression)
+            missing_columns = set(referenced_columns).difference(available_columns)
+            if missing_columns:
+                raise ValueError(
+                    f"Comparison expression {expression!r} references unknown "
+                    f"column(s): {sorted(missing_columns)!r}."
+                )
 
 
 def _filter_input_data(input_df):
@@ -164,10 +197,17 @@ def _filter_input_data(input_df):
             f"Applied particle cap={INPUT_PARTICLE_CAP}: "
             f"{len(input_df)}/{before_cap} filtered particles retained.",
         )
+    _log(
+        "input",
+        f"Selected {len(input_df)}/{initial_count} particles "
+        f"(type={INPUT_PARTICLE_TYPE!r}, cap={INPUT_PARTICLE_CAP}, "
+        f"filters={sum(bounds is not None for bounds in _input_filters().values())}).",
+    )
     return input_df.reset_index(drop=True)
 
 
 def run_sweep() -> Path:
+    comparison_combinations = _comparison_combinations()
     input_path = Path(INPUT_MCPL_PATH)
     if not input_path.is_file():
         raise FileNotFoundError(f"Input MCPL file does not exist: {input_path}")
@@ -223,18 +263,11 @@ def run_sweep() -> Path:
         for column, bounds in _input_filters().items()
         if bounds is not None
     }
-    _log("config", f"Input MCPL: {input_path.resolve()}")
     _log(
         "config",
-        f"Output directory: {output_directory.resolve()}; "
-        f"overwrite={OVERWRITE_OUTPUTS}; results={results_path.name}",
-    )
-    _log(
-        "config",
-        f"Input settings: particle_type={INPUT_PARTICLE_TYPE!r}, J={INPUT_J}, "
-        f"particle_cap={INPUT_PARTICLE_CAP}, filters={active_filters or 'none'}, "
-        f"translation={INPUT_TRASL}, rotation={INPUT_ROT}, "
-        f"switch_x2z={INPUT_SWITCH_X2Z}",
+        f"Input={input_path.resolve()}, output={output_directory.resolve()}, "
+        f"results={results_path.name}, particle_type={INPUT_PARTICLE_TYPE!r}, "
+        f"cap={INPUT_PARTICLE_CAP}, filters={active_filters or 'none'}.",
     )
     geometry_setting = (
         "automatic"
@@ -243,62 +276,29 @@ def run_sweep() -> Path:
     )
     _log(
         "config",
-        f"Fit sweep: sizes={SUBSAMPLE_SIZES}, methods={BANDWIDTH_METHODS}, "
-        f"kernels={KERNELS}, random_seed={RANDOM_SEED}; geometry={geometry_setting}, "
-        f"scaling={INPUT_SCALING}, importance={INPUT_IMPORTANCE}, "
-        f"overrides={FIT_OVERRIDES}",
-    )
-    _log(
-        "config",
-        f"Comparison: columns={COMPARISON_COLUMNS}, "
-        f"metrics={COMPARISON_METRICS or 'all'}, "
-        f"scaling_factor={COMPARISON_SCALING_FACTOR}, "
-        f"normalize_01={COMPARISON_NORMALIZE_01}, verbose={COMPARISON_VERBOSE}",
+        f"Sweep={len(SUBSAMPLE_SIZES)} sizes x {len(BANDWIDTH_METHODS)} methods "
+        f"x {len(KERNELS)} kernels (seed={RANDOM_SEED}, J={INPUT_J}, "
+        f"geometry={geometry_setting}, translation={INPUT_TRASL}, "
+        f"rotation={INPUT_ROT}, switch_x2z={INPUT_SWITCH_X2Z}); "
+        f"comparisons={len(comparison_combinations)} combinations, "
+        f"metrics={COMPARISON_METRICS or 'all'}.",
     )
     output_directory.mkdir(parents=True, exist_ok=True)
-    fieldnames = [
-        "subsample_size",
-        "bandwidth_method",
-        "kernel",
-        "metric",
-        "columns",
-        "score",
-    ]
-    result_rows: list[dict[str, object]] = []
-    completed_comparisons: set[tuple[int, str, str]] = set()
-    if results_path.exists() and not OVERWRITE_OUTPUTS:
-        with results_path.open("r", newline="", encoding="utf-8") as result_file:
-            for row in csv.DictReader(result_file):
-                result_rows.append(row)
-                completed_comparisons.add(
-                    (
-                        int(row["subsample_size"]),
-                        row["bandwidth_method"],
-                        row["kernel"],
-                    )
-                )
-        _log(
-            "comparison",
-            f"Loaded {len(result_rows)} existing result rows; "
-            f"{len(completed_comparisons)} combinations already compared.",
-        )
-    elif results_path.exists():
-        _log("comparison", f"Will replace existing results file: {results_path}")
 
-    _log("input", f"Reading and filtering input file: {input_path}")
+    _log("input", "Reading reference data.")
     input_df = data_augmentation.read_df_from_mcpl(
         input_path,
         n=-1,
     )
     input_df = _filter_input_data(input_df)
+    _validate_comparison_combinations(
+        comparison_combinations,
+        set(input_df.columns),
+    )
     if input_df.empty:
         raise ValueError("No input particles remain after filtering and applying the cap.")
     resample_size = len(input_df)
-    _log(
-        "input",
-        f"Reference and resample size: {resample_size} particles "
-        f"(after particle and range filters, then cap).",
-    )
+    _log("input", f"Reference and resample size: {resample_size} particles.")
     for size in SUBSAMPLE_SIZES:
         if size > resample_size:
             raise ValueError(
@@ -306,18 +306,20 @@ def run_sweep() -> Path:
             )
 
     # Create all requested subsamples before fitting any models.
-    _log("subsamples", "Starting subsample generation.")
+    _log("subsamples", "Generating requested subsamples.")
+    subsamples_created = 0
+    subsamples_skipped = 0
     for size_index, size in enumerate(SUBSAMPLE_SIZES):
         sample_path = output_directory / f"subsample_n{size}.mcpl.gz"
-        if sample_path.exists() and not OVERWRITE_OUTPUTS:
+        if sample_path.exists():
+            subsamples_skipped += 1
             _log("subsamples", f"Skipping existing subsample: {sample_path}")
             continue
         sample_seed = RANDOM_SEED + size_index
         _log(
             "subsamples",
             f"Creating size={size} from {resample_size} particles without replacement; "
-            f"random_state={sample_seed}, output={sample_path}, "
-            f"overwrite={OVERWRITE_OUTPUTS}.",
+            f"random_state={sample_seed}, output={sample_path}.",
         )
         sample_df = input_df.sample(
             n=size,
@@ -327,13 +329,20 @@ def run_sweep() -> Path:
         data_augmentation.write_mcpl(
             sample_df,
             sample_path,
-            force=OVERWRITE_OUTPUTS,
+            force=False,
         )
+        subsamples_created += 1
         _log("subsamples", f"Finished: {sample_path}")
+    _log(
+        "subsamples",
+        f"Done: {subsamples_created} created, {subsamples_skipped} already present.",
+    )
 
     # Fit all models. Keeping kernels adjacent lets each successful fit's
     # bandwidth be reused for the next kernel with the same method and size.
-    _log("fits", "Starting model fitting.")
+    _log("fits", "Fitting requested models.")
+    fits_created = 0
+    fits_skipped = 0
     for size in SUBSAMPLE_SIZES:
         sample_path = output_directory / f"subsample_n{size}.mcpl.gz"
         for method in BANDWIDTH_METHODS:
@@ -370,8 +379,9 @@ def run_sweep() -> Path:
                 if bw_kwargs:
                     fit_options["bw_kwargs"] = bw_kwargs
 
-                if model_path.exists() and not OVERWRITE_OUTPUTS:
+                if model_path.exists():
                     model_xml_path = model_path
+                    fits_skipped += 1
                     _log(
                         "fits",
                         f"Skipping existing model: size={size}, method={method}, "
@@ -384,14 +394,13 @@ def run_sweep() -> Path:
                         f"input={sample_path}, model={model_path}, bw_file={bw_path}, "
                         f"pt={INPUT_PARTICLE_TYPE!r}, J={INPUT_J}, "
                         f"translation={INPUT_TRASL}, rotation={INPUT_ROT}, "
-                        f"switch_x2z={INPUT_SWITCH_X2Z}, geometry={geometry_setting}, "
-                        f"overwrite={OVERWRITE_OUTPUTS}, fit_options={fit_options}.",
+                        f"switch_x2z={INPUT_SWITCH_X2Z}, fit_options={fit_options}.",
                     )
                     model_xml_path, _ = data_augmentation.fit(
                         mcpl_file_path=sample_path,
                         xml_file_path=model_path,
                         bw_file_path=bw_path,
-                        overwrite=OVERWRITE_OUTPUTS,
+                        overwrite=False,
                         pt=INPUT_PARTICLE_TYPE,
                         trasl=INPUT_TRASL,
                         rot=INPUT_ROT,
@@ -402,18 +411,23 @@ def run_sweep() -> Path:
                         kernel=kernel,
                         **fit_options,
                     )
+                    fits_created += 1
                     _log("fits", f"Finished model: {model_xml_path}")
                 previous_successful_fit = Path(model_xml_path)
+    _log("fits", f"Done: {fits_created} fitted, {fits_skipped} already present.")
 
     # Resample every fitted model only after the fit phase has completed.
-    _log("resampling", f"Starting resampling; each output has {resample_size} particles.")
+    _log("resampling", "Resampling fitted models.")
+    resamples_created = 0
+    resamples_skipped = 0
     for size in SUBSAMPLE_SIZES:
         for method in BANDWIDTH_METHODS:
             for kernel in KERNELS:
                 stem = _model_name(size, method, kernel)
                 model_path = output_directory / f"{stem}.xml"
                 resample_path = output_directory / f"{stem}_resampled.mcpl.gz"
-                if resample_path.exists() and not OVERWRITE_OUTPUTS:
+                if resample_path.exists():
+                    resamples_skipped += 1
                     _log(
                         "resampling",
                         f"Skipping existing resample: size={size}, method={method}, "
@@ -424,88 +438,65 @@ def run_sweep() -> Path:
                     "resampling",
                     f"Resampling size={size}, method={method}, kernel={kernel}; "
                     f"model={model_path}, amount={resample_size}, "
-                    f"output={resample_path}, overwrite={OVERWRITE_OUTPUTS}.",
+                    f"output={resample_path}.",
                 )
                 data_augmentation.resample(
                     xml_file_path=model_path,
                     mcpl_file_path=resample_path,
                     amount=resample_size,
-                    overwrite_if_exists=OVERWRITE_OUTPUTS,
+                    overwrite_if_exists=False,
                 )
+                resamples_created += 1
                 _log("resampling", f"Finished: {resample_path}")
+    _log(
+        "resampling",
+        f"Done: {resamples_created} generated, {resamples_skipped} already present.",
+    )
 
-    # Compare each method/kernel sweep as an ordered pivot range against the
-    # shared reference. Sizes are the pivot dimension and vary innermost.
-    _log("comparison", "Starting pivot comparisons.")
+    # Stream results through data_comparison, which skips rows already in CSV.
+    _log(
+        "comparison",
+        f"Comparing {len(SUBSAMPLE_SIZES)} sizes across "
+        f"{len(BANDWIDTH_METHODS) * len(KERNELS)} method/kernel pairs.",
+    )
     for method in BANDWIDTH_METHODS:
         for kernel in KERNELS:
-            pending_sizes = [
-                size
-                for size in SUBSAMPLE_SIZES
-                if (size, method, kernel) not in completed_comparisons
-            ]
-            if not pending_sizes:
-                _log(
-                    "comparison",
-                    f"Skipping method={method}, kernel={kernel}: "
-                    "all sizes already have saved results.",
-                )
-                continue
-
             resample_paths = [
                 output_directory
                 / f"{_model_name(size, method, kernel)}_resampled.mcpl.gz"
-                for size in pending_sizes
+                for size in SUBSAMPLE_SIZES
             ]
             _log(
                 "comparison",
                 f"Comparing method={method}, kernel={kernel}, "
-                f"pivot_sizes={pending_sizes}, reference_size={resample_size}; "
-                f"columns={COMPARISON_COLUMNS}, metrics={COMPARISON_METRICS or 'all'}, "
-                f"scaling_factor={COMPARISON_SCALING_FACTOR}, "
-                f"normalize_01={COMPARISON_NORMALIZE_01}, "
+                f"pivot_sizes={SUBSAMPLE_SIZES}, reference_size={resample_size}; "
+                f"combinations={len(comparison_combinations)}, "
+                f"metrics={COMPARISON_METRICS or 'all'}, "
                 f"resample_files={resample_paths}.",
             )
-            pivot_dfs = data_augmentation.iter_dfs_from_mcpl(resample_paths)
-            metrics = data_comparison.evaluate_pivots_against_reference(
-                pivot_dfs=pivot_dfs,
+            data_comparison.evaluate_pivots_against_reference(
+                pivot_dfs=data_augmentation.iter_dfs_from_mcpl(resample_paths),
                 reference_df=input_df,
-                columns=COMPARISON_COLUMNS,
+                columns=comparison_combinations,
                 metrics=COMPARISON_METRICS,
                 pivot_as_q=True,
                 scaling_factor=COMPARISON_SCALING_FACTOR,
                 normalize_01=COMPARISON_NORMALIZE_01,
                 verbose=COMPARISON_VERBOSE,
+                csv_path=results_path,
+                csv_metadata=[
+                    {
+                        "subsample_size": size,
+                        "bandwidth_method": method,
+                        "kernel": kernel,
+                    }
+                    for size in SUBSAMPLE_SIZES
+                ],
             )
-            metric_row_count = 0
-            for metric_name, scores_by_columns in metrics.items():
-                for column_key, scores in scores_by_columns.items():
-                    for size, score in zip(pending_sizes, scores):
-                        result_rows.append(
-                            {
-                                "subsample_size": size,
-                                "bandwidth_method": method,
-                                "kernel": kernel,
-                                "metric": metric_name,
-                                "columns": " | ".join(column_key),
-                                "score": score,
-                            }
-                        )
-                        metric_row_count += 1
-            completed_comparisons.update(
-                (size, method, kernel) for size in pending_sizes
-            )
-            _log(
-                "comparison",
-                f"Finished method={method}, kernel={kernel}; "
-                f"sizes={pending_sizes}, metric_rows={metric_row_count}.",
-            )
-
-    _log("results", f"Writing {len(result_rows)} rows to {results_path}.")
-    with results_path.open("w", newline="", encoding="utf-8") as result_file:
-        writer = csv.DictWriter(result_file, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(result_rows)
+    _log(
+        "results",
+        f"Incremental comparison results are in {results_path}.",
+    )
     _log("complete", f"Sweep complete. Results: {results_path.resolve()}")
     return results_path
 
