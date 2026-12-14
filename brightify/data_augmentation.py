@@ -19,7 +19,9 @@ import os
 import multiprocessing
 from pathlib import Path
 import tempfile
+import traceback
 from queue import Empty
+from numbers import Integral
 import mcpl
 import pandas as pd
 import numpy as np
@@ -28,7 +30,6 @@ import scipy.spatial.transform as st
 from brightify.data_comparison import *
 from xml.etree.ElementTree import parse
 from collections.abc import Iterable, Iterator, Sequence
-from pathlib import Path
 from typing import Union
 
 # ----- CONSTANTS -----
@@ -85,70 +86,102 @@ DEFAULT_COLUMNS_ALIASES_LOWERCASE = {
 # ----- GENERAL -----
 
 def process_func(func, **kwargs):
-    """
-    Run func with kwargs as parameters in a separate process,
-    to guard against python kernel crashes cause e.g. by calling C functions.
-    If func crashes, an Exception is raised that reveals the console output of func.
-    """
-    with tempfile.NamedTemporaryFile(mode='w+', delete=False, suffix='.log') as log_file:
-        log_file_name = log_file.name
-    queue = multiprocessing.Queue()
-    p = multiprocessing.Process(target=_worker_func, args=(queue, log_file_name, func), kwargs=kwargs)
-    p.start()
-    p.join() # Wait for the process to finish
+    """Run a callable in an isolated subprocess and return its result.
 
-    with open(log_file_name, 'r') as f:
-       log = f.read().strip()
-    # Check if the process crashed (exitcode != 0)
-    if p.exitcode != 0:
-        msg = f"The processing of 'func' crashed fatally (exit code {p.exitcode})."
-        if log:
-            msg += f"\n'func' log:\n{log}"
-        raise RuntimeError(msg)
-    try:
-        status, result = queue.get(timeout=5)
-    except Empty as exc:
-        raise RuntimeError("Worker exited without returning a result.") from exc
-    if status == "SUCCESS":
-        return result
-    msg = f"Error: {result}"
-    if log:
-        msg += f"\n'func' log:\n{log}"
-    raise RuntimeError(msg)
+    Subprocess isolation protects the caller from native crashes and separates
+    the callable's stdout/stderr. The result is valid only for
+    multiprocessing-serializable Python objects.
 
-def _worker_func(queue, log_file_name, func, **kwargs):
-    """Helper for process_func().
-    Runs func with kwargs in a separate process. If the func crashes, only this process dies.
-    - queue: multiprocessing Queue
-    - log_file_name: name of (temporary) file where to put the terminal output of func
-    - func: method to process with kwargs as parameters
-    - kwargs: parameters for func
+    Parameters
+    ----------
+    func : callable
+        Callable invoked in the child process with ``kwargs``.
+    **kwargs
+        Keyword arguments passed to ``func``.
 
     Returns
-    --
-    - Output of func (if no crash). If crash, then an exception is raised carrying the stderr and stdout (if exist).
+    -------
+    object
+        Value returned by ``func``.
+
+    Raises
+    ------
+    RuntimeError
+        If the child exits abnormally or ``func`` raises an exception.
     """
-    with open(log_file_name, 'w') as log_file:
-        sys.stderr.flush()
-        sys.stdout.flush()        
-        # Save original file descriptors so we can restore them later
-        orig_stderr = os.dup(2)
-        orig_stdout = os.dup(1)        
-        # Redirect OS-level stderr (2) and stdout (1) straight into our file
-        os.dup2(log_file.fileno(), 2)
-        os.dup2(log_file.fileno(), 1)
+    if not callable(func):
+        raise TypeError("func must be callable.")
+
+    log_file = tempfile.NamedTemporaryFile(mode="w+", suffix=".log", delete=False)
+    log_file_name = log_file.name
+    log_file.close()
+    queue = multiprocessing.Queue()
+    process = multiprocessing.Process(
+        target=_worker_func,
+        args=(queue, log_file_name, func),
+        kwargs=kwargs,
+    )
     try:
-        result = func(**kwargs)
-        queue.put(("SUCCESS", result))
-    except Exception as e:
-        queue.put(("ERROR", str(e)))
+        process.start()
+        process.join()
+        with open(log_file_name, "r", encoding="utf-8") as log_stream:
+            log = log_stream.read().strip()
+
+        if process.exitcode != 0:
+            message = (
+                f"Processing of {getattr(func, '__name__', type(func).__name__)!r} "
+                f"crashed fatally (exit code {process.exitcode})."
+            )
+            if log:
+                message += f"\nChild process log:\n{log}"
+            raise RuntimeError(message)
+
+        try:
+            status, result = queue.get(timeout=30)
+        except Empty as exc:
+            raise RuntimeError(
+                "Worker exited without returning a result."
+            ) from exc
+        if status == "SUCCESS":
+            return result
+
+        message = f"Error: {result}"
+        if log:
+            message += f"\nChild process log:\n{log}"
+        raise RuntimeError(message)
     finally:
+        queue.close()
+        queue.join_thread()
+        try:
+            os.unlink(log_file_name)
+        except FileNotFoundError:
+            pass
+
+def _worker_func(queue, log_file_name, func, **kwargs):
+    """Execute ``func`` in a child process and report the outcome over ``queue``.
+
+    Stdout and stderr are redirected to ``log_file_name`` at the file-descriptor
+    level so native libraries and Python both contribute to the diagnostic log.
+    """
+    with open(log_file_name, "w", encoding="utf-8") as log_file:
         sys.stderr.flush()
         sys.stdout.flush()
-        os.dup2(orig_stderr, 2)
-        os.dup2(orig_stdout, 1)
-        os.close(orig_stderr)
-        os.close(orig_stdout)
+        orig_stderr = os.dup(2)
+        orig_stdout = os.dup(1)
+        os.dup2(log_file.fileno(), 2)
+        os.dup2(log_file.fileno(), 1)
+        try:
+            result = func(**kwargs)
+            queue.put(("SUCCESS", result))
+        except BaseException:
+            queue.put(("ERROR", traceback.format_exc()))
+        finally:
+            sys.stderr.flush()
+            sys.stdout.flush()
+            os.dup2(orig_stderr, 2)
+            os.dup2(orig_stdout, 1)
+            os.close(orig_stderr)
+            os.close(orig_stdout)
 
 def remove_nans_of_df(
     data: pd.DataFrame, 
@@ -156,22 +189,47 @@ def remove_nans_of_df(
     ignore_index: bool = False,
     inplace: bool = False
 ) -> pd.DataFrame:
+    """Remove rows containing missing values from selected columns.
+
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Source table.
+    exempt_columns : iterable of object, optional
+        Column names to exclude from the missing-value check. Comparisons are
+        case-insensitive for string column names.
+    ignore_index : bool, default False
+        Reset the returned row index to 0-based integers.
+    inplace : bool, default False
+        Modify ``data`` and return it instead of copying.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Filtered table.
     """
-    Removes rows containing NaN values from a DataFrame.
-    Checks all columns by default, except those listed in 'exempt_columns'.
-    """
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("data must be a pandas DataFrame.")
+
     if exempt_columns is None:
         exempt_columns = []
+    elif isinstance(exempt_columns, (str, bytes)):
+        exempt_columns = [exempt_columns]
 
     df = data if inplace else data.copy()
-            
-    # Use lowercase set lookup for performance
     exempt_lower = {str(e).lower() for e in exempt_columns}
     cols_to_check = [
-        col for col in df.columns 
+        col for col in df.columns
         if str(col).lower() not in exempt_lower
     ]
-    
+
+    if not cols_to_check:
+        if inplace:
+            if ignore_index:
+                df.reset_index(drop=True, inplace=True)
+            return df
+        return df.reset_index(drop=True) if ignore_index else df
+
     if inplace:
         df.dropna(subset=cols_to_check, inplace=True)
         if ignore_index:
@@ -187,50 +245,96 @@ def homogenize_df(
     fill_defaults: bool = True,
     inplace=False,
 ) -> pd.DataFrame:
-    """
-    Cleans, renames, and filters a DataFrame regarding MCPL file standard.
+    """Normalize column names and fill standard MCPL fields.
 
-    1. Uses an optional `explanation` dictionary for explicit renamings (e.g., {'my_col': 'ekin'}).
-    2. Maps remaining columns automatically using global `DEFAULT_COLUMNS_ALIASES_LOWERCASE` (e.g. 'E_MeV' will be recognized to be 'ekin').
-    3. Discards unnecessary columns unless they are listed in `exempt_columns`.
-    4. Optionally fills missing standard MCPL columns with `DEFAULT_COLUMNS_VALUES`. 
+    Explicit renaming from ``explanation`` is applied first. Remaining names
+    are matched case-insensitively against ``DEFAULT_COLUMNS_ALIASES_LOWERCASE``.
+    Columns that are neither standard fields nor explicitly exempted are dropped.
 
-    The returned dataframe is guaranteed to only contain default column names, plus any `exempt_columns`.
-    
-    Edge Case: If you pass an explanation that maps a column to a custom name not found in DEFAULT_COLUMNS_VALUES nor in `exempt_columns`, then that column will be discarded. 
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Source table.
+    explanation : dict, optional
+        Mapping from source column names to destination names.
+    exempt_columns : iterable of object, optional
+        Additional names to retain after normalization.
+    fill_defaults : bool, default True
+        Add missing standard MCPL columns using ``DEFAULT_COLUMNS_VALUES``.
+    inplace : bool, default False
+        Rename and filter ``data`` itself instead of operating on a copy.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Table containing standard MCPL columns and retained exempt columns.
+
+    Notes
+    -----
+    A target name introduced by ``explanation`` is retained only when it is a
+    standard MCPL name or appears in ``exempt_columns``.
     """
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("data must be a pandas DataFrame.")
     if explanation is None:
         explanation = {}
+    if not isinstance(explanation, dict):
+        raise TypeError("explanation must be a dictionary.")
     if exempt_columns is None:
         exempt_columns = []
+    elif isinstance(exempt_columns, (str, bytes)):
+        exempt_columns = [exempt_columns]
+    else:
+        exempt_columns = list(exempt_columns)
 
     df = data if inplace else data.copy()
-    
+
     rename_map = {}
-    
+
     alias_to_standard = {}
     for std_col, aliases in DEFAULT_COLUMNS_ALIASES_LOWERCASE.items():
         for alias in aliases:
             alias_to_standard[alias.lower()] = std_col
-            
+
     exempt_lower = {str(e).lower() for e in exempt_columns}
-    
+    explanation_lower = {str(k).lower(): v for k, v in explanation.items()}
+
     for col in df.columns:
         col_str = str(col)
         col_lower = col_str.lower()
-        
+
         if col_str in explanation:
             rename_map[col] = explanation[col_str]
+        elif col_lower in explanation_lower:
+            rename_map[col] = explanation_lower[col_lower]
         elif col_lower in alias_to_standard:
             rename_map[col] = alias_to_standard[col_lower]
-            
+
     if rename_map:
         df.rename(columns=rename_map, inplace=True)
-    
-    # Filter columns efficiently 
-    valid_standard_cols = set(DEFAULT_COLUMNS_VALUES.keys())
+
+    # Normalize the spelling of standard names after explicit/automatic renaming.
+    standard_name_map = {
+        str(column).lower(): str(column)
+        for column in DEFAULT_COLUMNS_VALUES
+    }
+    standard_columns_rename = {
+        column: standard_name_map[str(column).lower()]
+        for column in df.columns
+        if str(column).lower() in standard_name_map
+    }
+    if standard_columns_rename:
+        df.rename(columns=standard_columns_rename, inplace=True)
+
+    duplicate_columns = df.columns[df.columns.duplicated()].tolist()
+    if duplicate_columns:
+        raise ValueError(
+            f"Multiple source columns normalize to the same name: {duplicate_columns!r}"
+        )
+
+    valid_standard_cols = set(DEFAULT_COLUMNS_VALUES)
     cols_to_keep = [
-        col for col in df.columns 
+        col for col in df.columns
         if col in valid_standard_cols or str(col).lower() in exempt_lower
     ]
     
@@ -247,17 +351,46 @@ def homogenize_df(
     return df
 
 # ----- 1. -----
-def read_df_from_mcpl(mcpl_file_path, n: int =-1, columns: set = {"ekin","pdgcode","x","y","z","ux","uy","uz","weight","time","polx","poly","polz","userflags"}):
+def read_df_from_mcpl(
+    mcpl_file_path,
+    n: int = -1,
+    columns: set = {
+        "ekin", "pdgcode", "x", "y", "z", "ux", "uy", "uz",
+        "weight", "time", "polx", "poly", "polz", "userflags",
+    },
+) -> pd.DataFrame:
+    """Read particles from an MCPL file into a DataFrame.
+
+    Parameters
+    ----------
+    mcpl_file_path : str or pathlib.Path
+        MCPL file to read.
+    n : int, default -1
+        Maximum particle count. ``-1`` reads the complete file.
+    columns : iterable of str, optional
+        MCPL fields to include. Unknown fields raise ``ValueError``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Requested fields in ``DEFAULT_COLUMNS_ORDER`` order.
     """
-    Read up to n particles from the mcpl file into a pandas dataframe. n==-1 means read all.
-    Only the specified columns are read.
-    """
-    if isinstance(n, bool) or not isinstance(n, int) or n < -1:
+    if isinstance(n, bool) or not isinstance(n, Integral) or n < -1:
         raise ValueError("n must be -1 or a non-negative integer.")
-    columns = sorted(columns, key=lambda col: DEFAULT_COLUMNS_ORDER.index(col))
+    n = int(n)
+    if columns is None:
+        columns = set(DEFAULT_COLUMNS_ORDER)
+    elif isinstance(columns, str):
+        columns = {columns}
+    else:
+        columns = set(columns)
+    unknown = columns.difference(DEFAULT_COLUMNS_ORDER)
+    if unknown:
+        raise ValueError(f"Unknown MCPL columns: {sorted(unknown)!r}")
+    columns = sorted(columns, key=DEFAULT_COLUMNS_ORDER.index)
     if n == 0:
         return pd.DataFrame(columns=columns)
-    blocklength = 100000
+    blocklength = 100_000 if n == -1 else max(1, min(n, 100_000))
     gen_file = mcpl.MCPLFile(str(Path(mcpl_file_path).absolute()), blocklength=blocklength)
     datas = []
     for i, p in enumerate(gen_file.particle_blocks):
@@ -299,30 +432,51 @@ def iter_dfs_from_mcpl(
 ) -> Iterator[pd.DataFrame]:
     """Lazily yield a DataFrame for each MCPL file path in ``mcpl_file_paths``.
 
-    ``n`` can be a single integer applied to every file (``-1`` means read all),
-    or an iterable/sequence of per-file ``n`` values matching ``mcpl_file_paths``.
+    Parameters
+    ----------
+    mcpl_file_paths : iterable of str or pathlib.Path
+        MCPL files to process from start to finish in the supplied order.
+    n : int or iterable of int, default -1
+        One maximum particle count for every file, or a matching count for each
+        file. ``-1`` reads every particle in a file.
+    columns : iterable of str, optional
+        MCPL fields included in every yielded DataFrame.
+
+    Yields
+    -------
+    pandas.DataFrame
+        The particles read from the next file.
+
+    Raises
+    ------
+    ValueError
+        If the paths or per-file counts are invalid or counts do not match.
     """
     if isinstance(mcpl_file_paths, (str, bytes)) or not isinstance(mcpl_file_paths, Iterable):
         raise ValueError("mcpl_file_paths must be an iterable of file paths.")
-    per_file_n_mode = not isinstance(n, (int, bool)) and not isinstance(n, (str, bytes)) and isinstance(n, Iterable)
-    if not per_file_n_mode and (isinstance(n, bool) or not isinstance(n, int)):
+    per_file_n_mode = not isinstance(n, (Integral, bool)) and not isinstance(n, (str, bytes)) and isinstance(n, Iterable)
+    if not per_file_n_mode and (isinstance(n, bool) or not isinstance(n, Integral)):
         raise ValueError("n must be an int or an iterable of ints.")
     n_iter: Iterator[int] | None = None
     if per_file_n_mode:
         if isinstance(n, Sequence):
             n_list = list(n)
             for val in n_list:
-                if isinstance(val, bool) or not isinstance(val, int):
+                if isinstance(val, bool) or not isinstance(val, Integral):
                     raise ValueError(f"Each entry in n must be an int, got {val!r}.")
+                if val < -1:
+                    raise ValueError(f"n must be -1 or a non-negative integer, got {val}.")
             n_iter = iter(n_list)
         else:
             def _validated_n_gen() -> Iterator[int]:
                 for val in n:  # type: ignore[union-attr]
-                    if isinstance(val, bool) or not isinstance(val, int):
+                    if isinstance(val, bool) or not isinstance(val, Integral):
                         raise ValueError(f"Each entry in n must be an int, got {val!r}.")
-                    yield val
+                    if val < -1:
+                        raise ValueError(f"n must be -1 or a non-negative integer, got {val}.")
+                    yield int(val)
             n_iter = _validated_n_gen()
-    col_set = set(columns)
+    col_set = {columns} if isinstance(columns, str) else set(columns)
     for file_path in mcpl_file_paths:
         if per_file_n_mode:
             assert n_iter is not None
@@ -345,14 +499,38 @@ def iter_dfs_from_mcpl(
 
 
 # ----- 2. -----
-def write_df_to_mcpl(data: pd.DataFrame, mcpl_file_path, double_prec=False, force=False):
+def write_mcpl(
+    data: pd.DataFrame,
+    mcpl_file_path,
+    double_prec: bool = False,
+    force: bool = False,
+) -> None:
+    """Write a DataFrame to an MCPL file using KDSource.
+
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Particle records. Supported fields are listed in
+        ``DEFAULT_COLUMNS_VALUES``.
+    mcpl_file_path : str or pathlib.Path
+        Destination MCPL path.
+    double_prec : bool, default False
+        Request double precision for the MCPL output.
+    force : bool, default False
+        Overwrite an existing destination file.
+
+    Notes
+    -----
+    Missing standard fields are populated from ``DEFAULT_COLUMNS_VALUES``.
+    Missing polarization and user-flag fields are passed as ``None``.
+    KDSource/MCPL may reject invalid energies or unnormalized direction vectors.
     """
-    Write dataframe to a mcpl file using kdsource.
-    Respected column names are: "ekin", "pdgcode", "x", "y", "z", "ux", "uy", "uz", "weight", "time", "polx", "poly", "polz", "userflags".
-    Missing columns will be set to default values found in DEFAULT_VALUES,
-    except "polx", "poly", "polz" and "userflags", which may be set to None in the mcpl file format.
-    Note that writing will fail if e.g. the direction vectors are not normalized or entirely zero, or energy is negative etc.
-    """
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("data must be a pandas DataFrame.")
+    if not isinstance(double_prec, (bool, np.bool_)):
+        raise TypeError("double_prec must be a bool.")
+    if not isinstance(force, (bool, np.bool_)):
+        raise TypeError("force must be a bool.")
     write_data = dict()
     N = len(data)
     for col, default in DEFAULT_COLUMNS_VALUES.items():
@@ -366,38 +544,69 @@ def write_df_to_mcpl(data: pd.DataFrame, mcpl_file_path, double_prec=False, forc
     process_func(kds.write_mcpl, filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
 
 
+def write_df_to_mcpl(
+    data: pd.DataFrame,
+    mcpl_file_path,
+    double_prec: bool = False,
+    force: bool = False,
+) -> None:
+    """Compatibility wrapper for :func:`write_mcpl`."""
+    return write_mcpl(data, mcpl_file_path, double_prec=double_prec, force=force)
+
+
 # ----- 3. -----
 def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for_neutrons=True, prefer_cartesian_output: bool = True):
-    """
-    Analyzes an MCPL pandas DataFrame to automatically find suitable metrics 
-    (as input to kdsource Geometry() constructor), and an importance vector,
-    omitting constant (zero-variance) variables entirely.
+    """Infer KDSource geometry metrics from an MCPL particle DataFrame.
 
-    Includes advanced heuristics for Wavelength, SurfR2, SurfCircle, Polar, and PolarMu.
+    The coordinates and directions may first be translated and/or rotated.
+    The input table is never modified. Constant or numerically zero weighted-
+    variance fields are omitted.
 
-    1. Transform input coordinates coordinate system using trasl and rot (without mutating input dataframe).
-    2. Compute the weighted variance of variables in the transformed frame.
-    3. Automatically select and instantiate the best matching metrics classes from the kdsource geom module,
-       omitting unnecessary/constant/zero-variance variables.
-    
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Particle records containing ``weight``, ``ekin``, ``x``, ``y``, ``z``,
+        ``ux``, ``uy``, ``uz``, and ``time``.
+    trasl : array-like of 3 floats, optional
+        Cartesian translation subtracted from particle positions.
+    rot : scipy.spatial.transform.Rotation or array-like, optional
+        Rotation applied to positions and directions. A 4-vector is interpreted
+        as a quaternion, a 3-vector as a rotation vector, and a 3x3 array as
+        a rotation matrix.
+    use_wavelength_for_neutrons : bool, default True
+        Use the wavelength metric for low-energy neutron-like samples.
+    prefer_cartesian_output : bool, default True
+        Prefer ``SurfCircle`` instead of radial ``SurfR``/``SurfR2`` metrics
+        for planar circular data.
+
     Returns
     -------
-    metrics : list
-        List of instantiated metrics corresponding to active dimensions.
-    importance: list
-        List of importance values (float), same order as `Geometry(metrics).varnames`.
-
-    Assumes "weight", "ekin", "x", "y", "z", "ux", "uy", "uz", and "time" 
-    are always present in df with valid non-NaN values.
+    list
+        Instantiated KDSource geometry metric objects.
     """
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("df must be a pandas DataFrame.")
     vars_list = ["ekin", "x", "y", "z", "ux", "uy", "uz", "time"]
-    weights = df["weight"].values
+    required = {"weight", *vars_list}
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError(f"Missing required columns: {sorted(missing)!r}")
+    weights = np.asarray(df["weight"].to_numpy(dtype=np.float64, copy=True))
+    if weights.size != len(df) or np.any(~np.isfinite(weights)) or np.any(weights < 0):
+        raise ValueError("weight must contain finite, non-negative values.")
+    if not np.isfinite(weights.sum()) or weights.sum() <= 0:
+        raise ValueError("weight must have a positive finite sum.")
     
     # ---------------------------------------------------------
     # 1. Apply User Transformation (trasl & rot) to Data First
     # ---------------------------------------------------------
-    pos = df[["x", "y", "z"]].values.astype(float)
-    dir_vecs = df[["ux", "uy", "uz"]].values.astype(float)
+    ekin_vals = df["ekin"].to_numpy(dtype=np.float64, copy=False)
+    time_vals = df["time"].to_numpy(dtype=np.float64, copy=False)
+    pos = df[["x", "y", "z"]].to_numpy(dtype=np.float64, copy=True)
+    dir_vecs = df[["ux", "uy", "uz"]].to_numpy(dtype=np.float64, copy=True)
+    numerical_values = np.column_stack((ekin_vals, pos, dir_vecs, time_vals))
+    if np.any(~np.isfinite(numerical_values)):
+        raise ValueError("Particle geometry columns must contain only finite values.")
     
     if rot is not None and not isinstance(rot, st.Rotation):
         rot = np.array(rot)
@@ -411,19 +620,21 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
             raise ValueError("Invalid rot format supplied.")
 
     if trasl is not None:
-        trasl_arr = np.array(trasl).reshape(1, 3)
+        trasl_arr = np.asarray(trasl, dtype=np.float64)
+        if trasl_arr.size != 3 or ~np.isfinite(trasl_arr).all():
+            raise ValueError("trasl must contain exactly three finite values.")
+        trasl_arr = trasl_arr.reshape(1, 3)
         pos -= trasl_arr
     
     if rot is not None:
         pos = rot.apply(pos, inverse=True)
         dir_vecs = rot.apply(dir_vecs, inverse=True)
 
-    transformed_data = np.column_stack([
-        df["ekin"].values,
-        pos,
-        dir_vecs,
-        df["time"].values
-    ])
+    transformed_data = numerical_values
+    transformed_data[:, 0] = ekin_vals
+    transformed_data[:, 1:4] = pos
+    transformed_data[:, 4:7] = dir_vecs
+    transformed_data[:, 7] = time_vals
 
     # ---------------------------------------------------------
     # 2. Compute Variable Weighted Variances in Aligned Frame
@@ -449,9 +660,10 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
 
     # --- A. Energy Dimension (ekin) ---
     if is_variable["ekin"]:
-        ekin_vals = df["ekin"].values
-        
-        is_thermal_neutron = use_wavelength_for_neutrons and np.median(ekin_vals) < 1e-6
+        is_thermal_neutron = (
+            use_wavelength_for_neutrons
+            and np.median(ekin_vals) < 1e-6
+        )
         
         if is_thermal_neutron:
             metrics.append(kds.geom.Wavelength()) # l
@@ -480,12 +692,17 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
         # Position Metric Selection
         if pos_active:
             if z_is_constant:
-                z_fixed = float(np.mean(z_val))
+                z_fixed = float(np.average(z_val, weights=weights))
                 xmin, xmax = float(np.min(x_val)), float(np.max(x_val))
                 ymin, ymax = float(np.min(y_val)), float(np.max(y_val))
                 
                 r_vals = np.sqrt(x_val**2 + y_val**2)
-                is_polar = np.std(r_vals) < (np.mean(r_vals) * 0.5) and np.min(r_vals) == 0
+                mean_r = float(np.average(r_vals, weights=weights))
+                variance_r = float(np.average((r_vals - mean_r) ** 2, weights=weights))
+                is_polar = (
+                    np.sqrt(max(variance_r, 0.0)) < mean_r * 0.5
+                    and np.min(r_vals) == 0.0
+                )
                 
                 if is_polar:
                     rho_max = float(np.max(r_vals))
@@ -527,7 +744,6 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
 
     # --- C. Time Dimension (time) ---
     if is_variable["time"]:
-        time_vals = df["time"].values
         if np.all(time_vals > 0) and (np.max(time_vals) / np.min(time_vals) > 10):
             metrics.append(kds.geom.Decade())
         else:
@@ -539,22 +755,45 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
 # ----- 4. -----
 
 def load_source(xml_file_path):
-    """
-    Returns things from a kdsource model's xml file (no fitting is done here).
-    
+    """Load the fitted KDSource model fields from an XML file.
+
+    Parameters
+    ----------
+    xml_file_path : str or pathlib.Path
+        KDSource model XML file.
+
     Returns
     -------
-    Dictionary with keys:
-    `J`: double; based on the "J" field in the xml file,
-    `kernel`: str; based on the "kernel" field in the xml file; "gaussian", "epa" or "box"
-    `plist`: kdsource PList; based on the "PList" field in the xml file,
-    `geom`: kdsource Geometry; based on the "Geom" field in the xml file,
-    `scaling`: numpy array; based on the "scaling" field in the xml file,
-    `bw`: numpy array or double; based on the "BW" field in the xml file,
+    dict
+        Keys are ``J``, ``kernel``, ``PList``, ``Geom``, ``scaling``, and
+        ``BW``. No fitting or resampling is performed.
+
+    Raises
+    ------
+    ValueError
+        If required XML fields are missing or have invalid values.
     """
     tree = parse(xml_file_path)
     root = tree.getroot()
-    J = np.double(root.find("J").text)
+    j_element = root.find("J")
+    plist_element = root.find("PList")
+    geom_element = root.find("Geom")
+    scaling_element = root.find("scaling")
+    bw_element = root.find("BW")
+    missing = [
+        name for name, element in (
+            ("J", j_element),
+            ("PList", plist_element),
+            ("Geom", geom_element),
+            ("scaling", scaling_element),
+            ("BW", bw_element),
+        )
+        if element is None or element.text is None
+    ]
+    if missing:
+        raise ValueError(f"Missing required XML fields: {missing!r}")
+
+    J = np.double(j_element.text)
     kernel_el = root.find("kernel")
     if kernel_el is not None:
         kernel = kernel_el.text
@@ -566,14 +805,16 @@ def load_source(xml_file_path):
         kernel = "epa"
     elif kernel == "b":
         kernel = "box"
-    plist = kds.PList.load(root.find("PList"))
-    geom = kds.Geometry.load(root.find("Geom"))
-    scaling = np.array(root.find("scaling").text.split(), dtype="float64")
-    bw_el = root.find("BW")
-    if bool(int(bw_el.attrib["variable"])):
-        bw = np.fromfile(bw_el.text, dtype="float32").astype("float64")
+    plist = kds.PList.load(plist_element)
+    geom = kds.Geometry.load(geom_element)
+    scaling = np.asarray(scaling_element.text.split(), dtype=np.float64)
+    variable_attribute = bw_element.attrib.get("variable")
+    if variable_attribute is None:
+        raise ValueError("Missing required XML attribute 'variable' on BW.")
+    if bool(int(variable_attribute)):
+        bw = np.fromfile(bw_element.text, dtype=np.float32).astype(np.float64)
     else:
-        bw = np.double(bw_el.text)
+        bw = np.double(bw_element.text)
     return {
         "J": J,
         "kernel": kernel,
@@ -600,54 +841,82 @@ def fit(mcpl_file_path, xml_file_path,
         skip = 0,
         scaling = None,
         importance = None,
-        bw_kwargs = {},
+        bw_kwargs = None,
         adjust_N = True):
-    """
-    This initializes a plist, a geometry, and a source i.e. KDE model, which is then fitted, and saved.
+    """Create, fit, and save a KDSource KDE model.
 
     Parameters
-    ---------
-    I/O:
-    - mcpl_file_path: input mcpl(.gz) file path
-    - xml_file_path: output model file path
-    - bw_file_path (optional): file path for save() method (required only if variable bandwidth method; default = xml path with '.bws' ending)
-    - copy_from_xml_path (optional): xml file from which to re-use values
-    - copy_fields (optional): list-like of fields to re-use.
-    Available fields: "J", "kernel", "PList", "Geom", "scaling", "BW". None means all fields.
-    
-    plist parameters:
-    - pt: particle string shorthand e.g. "n"
-    - trasl: translation. Overridden by value in copy xml "PList".
-    - rot: rotation. Overridden by value in copy xml "PList".
-    - switch_x2z: Overriden by value in copy xml "PList".
-    
-    geometry parameters:
-    - geometry: A kdsource.geom.Geometry object. Overriden by copy xml "Geom".
-    The geometry obtains the same trasl and rot that the plist has.
-    If None, it will be attempted to detect a suitable Geometry automatically. 
-    
-    source parameters (besides plist and geometry):
-    - bw: bandwidth method ("auto", "silv", "knn" or "mlcv"), or scalar value, or array of values.
-    Overridden by value in copy xml "BW".
-    - J: Overridden by value in copy xml "J".
-    - kernel: "gaussian", "epa" or "box". Overridden by value in copy xml "kernel".
-    
-    fit parameters:
-    - N: number of particles (of type "pt") used at most for the fitting (-1 means all particles)
-    - skip:
-    - scaling: length 8 vector (for variables ekin, x, y, z, ux, uy, uz, time)
-    - importance: length 8 vector (for variables ekin, x, y, z, ux, uy, uz, time). 
-    Note that importance is automatically decided when geometry is None, but that can be overridden by this parameter.
-    - bw_kwargs: kwargs for optimize_bw() and bw_auto(), bw_silv(), bw_knn(), or bw_mlcv()
-    
-    save parameters (besides xml_file_path and bw_file_path):
-    - adjust_N: 
+    ----------
+    mcpl_file_path : str or pathlib.Path
+        Input MCPL or MCPL.GZ file.
+    xml_file_path : str or pathlib.Path
+        Destination KDSource XML model.
+    bw_file_path : str or pathlib.Path, optional
+        Destination variable-bandwidth file. Defaults to ``xml_file_path`` with
+        a ``.bws`` suffix.
+    copy_from_xml_path : str or pathlib.Path, optional
+        Existing model whose selected fields should be reused.
+    copy_fields : iterable of str, optional
+        Fields reused from ``copy_from_xml_path``: ``J``, ``kernel``, ``PList``,
+        ``Geom``, ``scaling``, or ``BW``. ``None`` reuses all fields.
+    pt : str, default "n"
+        Particle type shorthand used to construct the KDSource PList.
+    trasl : array-like, optional
+        PList translation. A copied PList takes precedence.
+    rot : array-like or scipy.spatial.transform.Rotation, optional
+        PList rotation. A copied PList takes precedence.
+    switch_x2z : bool, default False
+        PList coordinate-axis switch. A copied PList takes precedence.
+    geometry : kdsource.geom.Geometry, optional
+        User geometry. If omitted, geometry is inferred from a 100,000-particle
+        sample. A copied geometry takes precedence.
+    bw : {"auto", "silv", "knn", "mlcv"} or float or array-like, default "auto"
+        Bandwidth method or value. A copied BW field takes precedence.
+    J : float, default 1
+        Source intensity. A copied J field takes precedence.
+    kernel : {"gaussian", "epa", "box"}, default "gaussian"
+        Kernel name. A copied kernel field takes precedence.
+    N : int, default -1
+        Maximum number of particles used to fit. ``-1`` uses all particles.
+    skip : int, default 0
+        Number of initial fitting particles to skip.
+    scaling : array-like of length 8, optional
+        Scaling values for ``ekin``, ``x``, ``y``, ``z``, ``ux``, ``uy``,
+        ``uz``, and ``time``. A copied scaling field takes precedence.
+    importance : array-like of length 8, optional
+        Importance values for the same eight variables.
+    bw_kwargs : dict, optional
+        Keyword arguments for bandwidth optimization. Unsupported keys are
+        discarded; absent ``grid`` values trigger several fitting attempts.
+    adjust_N : bool, default True
+        Adjust the saved source intensity for the fitted particle count.
 
     Returns
     -------
-    xml_file_path, bw_file_path
+    tuple[str, str | None]
+        Absolute XML path and, if it exists, absolute bandwidth-file path.
+
+    Raises
+    ------
+    RuntimeError
+        If every bandwidth/grid fitting attempt fails.
     """
+    if bw_kwargs is None:
+        bw_kwargs = {}
+    elif not isinstance(bw_kwargs, dict):
+        raise TypeError("bw_kwargs must be a dictionary.")
     standard_variable_names = ["ekin", "x", "y", "z", "ux", "uy", "uz", "time"]
+    if isinstance(N, bool) or not isinstance(N, Integral) or N < -1:
+        raise ValueError("N must be -1 or a non-negative integer.")
+    N = int(N)
+    if isinstance(skip, bool) or not isinstance(skip, Integral) or skip < 0:
+        raise ValueError("skip must be a non-negative integer.")
+    skip = int(skip)
+    for name, value in (("scaling", scaling), ("importance", importance)):
+        if value is not None:
+            value_array = np.asarray(value)
+            if value_array.ndim != 1 or value_array.size != 8:
+                raise ValueError(f"{name} must be a length-8 one-dimensional array.")
 
     # check file path parameters:
     mcpl_file_path = str(Path(mcpl_file_path).absolute())
@@ -661,6 +930,16 @@ def fit(mcpl_file_path, xml_file_path,
     copy_from_xml_path = str(Path(copy_from_xml_path).absolute()) if copy_from_xml_path is not None else None
     copy_dict = {}
     if copy_from_xml_path is not None:
+        if copy_fields is not None:
+            if isinstance(copy_fields, str):
+                copy_fields = [copy_fields]
+            elif not isinstance(copy_fields, Iterable):
+                raise TypeError("copy_fields must be an iterable of field names.")
+            copy_fields = set(copy_fields)
+            allowed_copy_fields = {"J", "kernel", "PList", "Geom", "scaling", "BW"}
+            unknown_copy_fields = copy_fields.difference(allowed_copy_fields)
+            if unknown_copy_fields:
+                raise ValueError(f"Unknown copy_fields: {sorted(unknown_copy_fields)!r}")
         copy_dict = load_source(copy_from_xml_path)
         copy_dict = {k: v for k, v in copy_dict.items() if copy_fields is None or k in copy_fields}
         print(f"Re-using values from {copy_from_xml_path} for fields: {list(copy_dict.keys())}")
@@ -773,12 +1052,36 @@ def fit(mcpl_file_path, xml_file_path,
 def resample(xml_file_path, mcpl_file_path, amount,
              rng=None,
              overwrite_if_exists=False):
+    """Generate particles from a fitted KDSource model.
+
+    Parameters
+    ----------
+    xml_file_path : str or pathlib.Path
+        Fitted source model XML file.
+    mcpl_file_path : str or pathlib.Path
+        Destination MCPL file.
+    amount : int
+        Number of particles to generate.
+    rng : object, optional
+        Random-number generator accepted by KDSource.
+    overwrite_if_exists : bool, default False
+        Permit replacement of an existing destination file.
+
+    Returns
+    -------
+    object
+        Value returned by ``kds.resample_to_mcpl``, normally ``None``.
+    """
+    if isinstance(amount, bool) or not isinstance(amount, Integral) or amount < 0:
+        raise ValueError("amount must be a non-negative integer.")
+    if not isinstance(overwrite_if_exists, (bool, np.bool_)):
+        raise TypeError("overwrite_if_exists must be a bool.")
     params = {"kds_sourcefile": str(Path(xml_file_path).absolute()),
               "destination_mcpl": str(Path(mcpl_file_path).absolute()),
               "nout": amount,
               "rng": rng,
               "force": overwrite_if_exists}
-    process_func(kds.resample_to_mcpl, **params)
+    return process_func(kds.resample_to_mcpl, **params)
 
 
 # ----- 6. -----
