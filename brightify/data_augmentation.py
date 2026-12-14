@@ -827,6 +827,7 @@ def load_source(xml_file_path):
 
 def fit(mcpl_file_path, xml_file_path,
         bw_file_path = None,
+        overwrite = False,
         copy_from_xml_path = None,
         copy_fields = None,
         pt="n",
@@ -880,11 +881,10 @@ def fit(mcpl_file_path, xml_file_path,
         Maximum number of particles used to fit. ``-1`` uses all particles.
     skip : int, default 0
         Number of initial fitting particles to skip.
-    scaling : array-like of length 8, optional
-        Scaling values for ``ekin``, ``x``, ``y``, ``z``, ``ux``, ``uy``,
-        ``uz``, and ``time``. A copied scaling field takes precedence.
-    importance : array-like of length 8, optional
-        Importance values for the same eight variables.
+    scaling : array-like, optional
+        Scaling values for the geometry's variables. A copied scaling field takes precedence.
+    importance : array-like, optional
+        Importance values for the variables.
     bw_kwargs : dict, optional
         Keyword arguments for bandwidth optimization. Unsupported keys are
         discarded; absent ``grid`` values trigger several fitting attempts.
@@ -915,14 +915,28 @@ def fit(mcpl_file_path, xml_file_path,
     for name, value in (("scaling", scaling), ("importance", importance)):
         if value is not None:
             value_array = np.asarray(value)
-            if value_array.ndim != 1 or value_array.size != 8:
-                raise ValueError(f"{name} must be a length-8 one-dimensional array.")
+            if value_array.ndim != 1:
+                raise ValueError(f"{name} must be a one-dimensional array.")
 
     # check file path parameters:
     mcpl_file_path = str(Path(mcpl_file_path).absolute())
-    xml_file_path = str(Path(xml_file_path).absolute())
+
+    xml_file_path = Path(xml_file_path).absolute()
+    if xml_file_path.exists():
+        if overwrite:
+            print("xml file already exists and will potentially be overwritten")
+        else:
+            raise ValueError("xml file already exists and overwrite = False")
+    xml_file_path = str(xml_file_path)
+    
     if bw_file_path is not None:
-        bw_file_path = str(Path(bw_file_path).absolute())
+        bw_file_path = Path(bw_file_path).absolute()
+        if bw_file_path.exists():
+            if overwrite:
+                print("bw file already exists and will potentially be overwritten")
+            else:
+                raise ValueError("bw file already exists and overwrite = False")
+        bw_file_path = str(bw_file_path)
     else:
         bw_file_path = str(Path(xml_file_path).with_suffix(".bws").absolute())
 
@@ -942,7 +956,7 @@ def fit(mcpl_file_path, xml_file_path,
                 raise ValueError(f"Unknown copy_fields: {sorted(unknown_copy_fields)!r}")
         copy_dict = load_source(copy_from_xml_path)
         copy_dict = {k: v for k, v in copy_dict.items() if copy_fields is None or k in copy_fields}
-        print(f"Re-using values from {copy_from_xml_path} for fields: {list(copy_dict.keys())}")
+        print("Re-using values for fields "+str(list(copy_dict.keys()))+" from "+str(copy_from_xml_path))
 
     # --- make plist, geometry, source and then fit and save model xml ---
     # --------------------------------------------------------------------
@@ -961,7 +975,7 @@ def fit(mcpl_file_path, xml_file_path,
     if "Geom" in copy_dict:
         geometry = copy_dict["Geom"]
     if geometry is None:
-        parts, ws = plist.get(N=100_000) # this already has trasl and rot applied.
+        parts, ws = plist.get(N=-1) # this already has trasl and rot applied.
         test_df = pd.DataFrame(parts, columns = standard_variable_names) # this still has trasl and rot applied.
         test_df["weight"] = ws
         auto_metrics = automatic_metrics(df=test_df, trasl=None, rot=None) # trasl and rot are already applied to test_df, so we don't need to apply them again here.
@@ -997,9 +1011,10 @@ def fit(mcpl_file_path, xml_file_path,
     fitting_parameters = {"N":N, "skip":skip,
      "scaling":scaling, "importance":importance,
      "bw_method":None} # using bw_method = None, so the bw optimization is skipped if source.bw_method is None too.
-    
-    no_grid = object()
-    grids = [no_grid]
+
+
+    bw_method_name = bw if isinstance(bw, str) else None
+    grid_allowed = True if bw_method_name in {"auto", "mlcv"} else False
     if not len(bw_kwargs) == 0: 
         # filter bw_kwargs so nothing crashes.
         allowed_bw_kwargs_all = {"weightfun", "maskfun"} # optimize_bw()
@@ -1007,7 +1022,6 @@ def fit(mcpl_file_path, xml_file_path,
         allowed_bw_kwargs_silv = set()
         allowed_bw_kwargs_knn = {"K_eff", "k", "batch_size"} # bw_knn()
         allowed_bw_kwargs_mlcv = {"n_splits", "seed", "grid", "show"} # bw_mlcv()
-        bw_method_name = bw if isinstance(bw, str) else None
         bw_kwargs = {k:v for k,v in bw_kwargs.items()
                     if k in allowed_bw_kwargs_all
                     or (bw_method_name == "auto" and k in allowed_bw_kwargs_auto)
@@ -1016,7 +1030,10 @@ def fit(mcpl_file_path, xml_file_path,
                     or (bw_method_name == "mlcv" and k in allowed_bw_kwargs_mlcv)}
         print("bw_kwargs that were accepted are:", str(bw_kwargs))
 
-        if "grid" in bw_kwargs:
+    no_grid = object()
+    grids = [no_grid]
+    if grid_allowed:
+        if bw_kwargs.get("grid") is not None:
             grids = [bw_kwargs["grid"]] # length 1
         else:
             grids = [np.logspace(-0.1*(10*(i**0.5)+1), 0.1*(10*(i**0.5)**0.5+1), 10) for i in range(5)]
@@ -1024,8 +1041,12 @@ def fit(mcpl_file_path, xml_file_path,
     fit_succeeded = False
     fit_errors = []
     for i_attempt, g in enumerate(grids):
+        if fit_succeeded: break
         if g is not no_grid:
             bw_kwargs["grid"] = g
+            print("Using grid "+"str(g)")
+        else:
+            print("Using no grid")
         try:
             # the fit call below sets the source.scaling variable (which the constructor doesnt do)
             source.fit(**fitting_parameters, **bw_kwargs) # does not require kernel
@@ -1081,6 +1102,7 @@ def resample(xml_file_path, mcpl_file_path, amount,
               "nout": amount,
               "rng": rng,
               "force": overwrite_if_exists}
+    print("Resampling with parameters "+str(params))
     return process_func(kds.resample_to_mcpl, **params)
 
 
