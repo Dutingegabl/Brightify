@@ -1,0 +1,24 @@
+output_directory = "./subsample_sweep_1"
+results_filename = "comparison_results.csv"
+strict_manifest = false
+
+input_mcpl_path = "./examples/uniform/output.mcpl.gz"
+input_particle_type = "n"
+input_j = 1
+input_particle_cap = 10000
+# input_filter_t = [0.0, 0.05]
+
+subsample_sizes = [50, 100, 200, 500, 1000, 2000, 5000]
+random_seed = 42
+bandwidth_methods = ["silv"]
+kernels = ["box"]
+
+comparison_columns = ["x*y"]
+comparison_extra_columns = ["log(10/ekin)"]
+# comparison_extra_combinations = [["x", "y", "time"]]
+comparison_scaling_factor = 1.0
+comparison_max_workers = 7
+comparison_verbose = true
+
+# [fit_overrides.'100|silv|epa'.kwargs]
+# show = false
