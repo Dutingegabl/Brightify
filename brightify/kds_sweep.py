@@ -5,8 +5,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-import json
+from datetime import datetime, timezone
 from itertools import combinations
+import json
 from numbers import Integral
 import os
 from pathlib import Path
@@ -15,9 +16,12 @@ import sys
 import threading
 import time
 
+import pandas as pd
+
 from brightify import data_augmentation
 from brightify import data_comparison
 
+_WEIGHT_COL = "weight"
 
 # ---------- BEGIN OF USER INPUT ------------------------------------------
 
@@ -26,11 +30,13 @@ class SweepConfig:
     """Configuration for MCPL subsampling, KDSource fitting, resampling, and comparison."""
 
     # I/O configuration
-    output_directory: Path = Path("./kds_sweep")
-    results_filename: str = "kds_comparisons.csv"
+    output_directory: Path | None = None
+    results_filename: str = "comparisons.csv"
 
     # Input file & particle selection
-    input_mcpl_path: Path = Path("./examples/uniform/output.mcpl.gz")
+    input_mcpl_path: Path | None = None
+    # Chunk size used when streaming input MCPL before filtering/concatenating.
+    input_chunk_size: int = 100_000
     # "n", "e" or "p". Filters mixed-particle input before applying the cap.
     input_particle_type: str = "n"
     input_j: int = 1
@@ -68,7 +74,9 @@ class SweepConfig:
     fit_overrides: dict[tuple[int, str, str], dict[str, object]] = field(default_factory=dict)
 
     # Comparison parameters forwarded to data_comparison.evaluate_pivots_against_reference
-    comparison_columns: list[str] = field(default_factory=lambda: ["x*y"])
+    comparison_columns: list[str] = field(
+        default_factory=lambda: ["ekin", "x", "y", "z", "ux", "uy", "uz"]
+    )
     comparison_extra_columns: list[str] = field(default_factory=list)
     comparison_extra_combinations: list[tuple[str, ...]] = field(default_factory=list)
     comparison_metrics: list[str] | str | None = field(
@@ -97,6 +105,8 @@ class SweepConfig:
 
 _LOG_LOCK = threading.Lock()
 _METRICS_LOCK = threading.RLock()
+_TELEMETRY_FILE_LOCK = threading.Lock()
+
 
 def _log(stage: str, message: str) -> None:
     with _LOG_LOCK:
@@ -116,11 +126,9 @@ def _format_bytes(num_bytes: int | None) -> str:
 
 
 def _os_peak_rss_bytes() -> int | None:
-    """Return process peak RSS in bytes via getrusage when supported."""
     if hasattr(resource, "getrusage"):
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         if rss > 0:
-            # Linux reports ru_maxrss in KiB; macOS reports bytes.
             if sys.platform == "darwin":
                 return int(rss)
             return int(rss) * 1024
@@ -143,8 +151,6 @@ def _current_rss_bytes() -> int | None:
 
 
 class _RssPoller(threading.Thread):
-    """Background thread that samples current RSS to capture per-stage peaks."""
-
     def __init__(self, interval: float = 0.05) -> None:
         super().__init__(daemon=True)
         self.interval = max(0.005, float(interval))
@@ -175,8 +181,6 @@ class _RssPoller(threading.Thread):
 
 @dataclass
 class SweepReport:
-    """Sweep result path along with stage/task timing and peak RSS memory telemetry."""
-
     results_path: Path
     timings_seconds: dict[str, float] = field(default_factory=dict)
     task_timings_seconds: dict[str, float] = field(default_factory=dict)
@@ -209,10 +213,7 @@ class SweepReport:
     def to_json(self, indent: int = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent)
 
-    def summary_df(self):
-        """Return a pandas DataFrame summarizing stage durations and peak RSS memory."""
-        import pandas as pd
-
+    def summary_df(self) -> pd.DataFrame:
         stages = list(
             dict.fromkeys(
                 [*self.timings_seconds.keys(), *self.peak_memory_by_stage_bytes.keys()]
@@ -231,20 +232,54 @@ class SweepReport:
             )
         return pd.DataFrame(rows)
 
-class _TelemetryTracker:
-    """Tracks stage/task timings and peak memory usage across a sweep."""
 
-    def __init__(self, poll_interval: float = 0.05) -> None:
+def _append_telemetry_record(telemetry_path: Path | None, record: dict[str, object]) -> None:
+    if telemetry_path is None:
+        return
+    telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record) + "\n"
+    with _TELEMETRY_FILE_LOCK:
+        with open(telemetry_path, "a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+
+
+class _TelemetryTracker:
+    def __init__(
+        self,
+        poll_interval: float = 0.05,
+        telemetry_path: Path | None = None,
+    ) -> None:
         self.poll_interval = poll_interval
+        self.telemetry_path = Path(telemetry_path) if telemetry_path is not None else None
         self.timings_seconds: dict[str, float] = {}
         self.task_timings_seconds: dict[str, float] = {}
         self.peak_memory_by_stage_bytes: dict[str, int | None] = {}
         self._overall_peak_bytes: int | None = _os_peak_rss_bytes() or _current_rss_bytes()
 
+    def write_summary_line(
+        self,
+        stage: str,
+        duration_seconds: float,
+        stage_peak_bytes: int | None,
+    ) -> None:
+        overall_peak = self.peak_memory_bytes()
+        _append_telemetry_record(
+            self.telemetry_path,
+            {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "stage": stage,
+                "duration_seconds": duration_seconds,
+                "peak_memory_bytes": stage_peak_bytes,
+                "peak_memory_human": _format_bytes(stage_peak_bytes),
+                "overall_peak_memory_bytes": overall_peak,
+                "overall_peak_memory_human": _format_bytes(overall_peak),
+            },
+        )
+
     def _record_peak(self, stage: str, polled_peak: int | None) -> int | None:
         os_peak = _os_peak_rss_bytes()
         curr_rss = _current_rss_bytes()
-
         stage_candidates = [v for v in (polled_peak, curr_rss, os_peak) if v is not None]
         stage_peak = max(stage_candidates) if stage_candidates else None
 
@@ -278,6 +313,7 @@ class _TelemetryTracker:
             stage_peak = self._record_peak(name, polled_peak)
             with _METRICS_LOCK:
                 self.timings_seconds[name] = self.timings_seconds.get(name, 0.0) + elapsed
+            self.write_summary_line(name, elapsed, stage_peak)
             _log(
                 "telemetry",
                 f"Stage {name!r} finished in {elapsed:.3f}s; "
@@ -285,13 +321,11 @@ class _TelemetryTracker:
                 f"(overall peak={_format_bytes(self._overall_peak_bytes)}).",
             )
 
-
     def record_task(self, name: str, elapsed_seconds: float) -> None:
         curr_rss = _current_rss_bytes()
         with _METRICS_LOCK:
             self.task_timings_seconds[name] = elapsed_seconds
             self._record_peak("fits", curr_rss)
-
 
     def peak_memory_bytes(self) -> int | None:
         candidates = [
@@ -308,6 +342,10 @@ class _TelemetryTracker:
             return self._overall_peak_bytes
 
 
+def _model_name(size: int, method: str, kernel: str) -> str:
+    return f"n{size}_{method}_{kernel}"
+
+
 def _input_filters(cfg: SweepConfig) -> dict[str, tuple[float | None, float | None] | None]:
     return {
         "ekin": cfg.input_filter_ekin,
@@ -319,10 +357,6 @@ def _input_filters(cfg: SweepConfig) -> dict[str, tuple[float | None, float | No
         "uz": cfg.input_filter_uz,
         "time": cfg.input_filter_t,
     }
-
-
-def _model_name(size: int, method: str, kernel: str) -> str:
-    return f"n{size}_{method}_{kernel}"
 
 
 def _comparison_combinations(cfg: SweepConfig) -> list[tuple[str, ...]]:
@@ -352,67 +386,85 @@ def _validate_comparison_combinations(
                     f"column(s): {sorted(missing_columns)!r}."
                 )
 
+def _required_comparison_columns(
+    comparison_combinations: list[tuple[str, ...]],
+    available_columns: set[str] | None = None,
+) -> list[str]:
+    if available_columns is not None:
+        _validate_comparison_combinations(comparison_combinations, available_columns)
+    needed: list[str] = [_WEIGHT_COL]
+    seen: set[str] = {_WEIGHT_COL}
+    for combination in comparison_combinations:
+        for expression in combination:
+            if available_columns is None or expression in available_columns:
+                if expression not in seen:
+                    seen.add(expression)
+                    needed.append(expression)
+            else:
+                for col in data_comparison._extract_formula_names(expression):
+                    if col in available_columns and col not in seen:
+                        seen.add(col)
+                        needed.append(col)
+    return needed
 
-def _filter_input_data(input_df, cfg: SweepConfig):
-    particle_codes = {"n": 2112, "e": 11, "p": 2212}
-    if cfg.input_particle_type not in particle_codes:
-        raise ValueError("input_particle_type must be one of 'n', 'e', or 'p'.")
-    if "pdgcode" not in input_df.columns:
-        raise ValueError("Input DataFrame is missing required 'pdgcode' column.")
 
-    initial_count = len(input_df)
-    input_df = input_df.loc[input_df["pdgcode"] == particle_codes[cfg.input_particle_type]]
-    _log(
-        "input",
-        f"Particle filter type={cfg.input_particle_type!r} "
-        f"(pdgcode={particle_codes[cfg.input_particle_type]}): "
-        f"{len(input_df)}/{initial_count} particles remain.",
-    )
+def _load_filtered_input_df(
+    input_path: Path,
+    cfg: SweepConfig,
+    comparison_combinations: list[tuple[str, ...]],
+) -> pd.DataFrame:
+    filtered_chunks: list[pd.DataFrame] = []
+    retained_count = 0
+    target_cols: list[str] | None = None
+    range_filters = _input_filters(cfg)
 
-    filters = _input_filters(cfg)
-    for column, bounds in filters.items():
-        if bounds is None:
+    for chunk in data_augmentation.iter_df_chunks_from_mcpl(
+        input_path,
+        n=-1,
+        chunk_size=cfg.input_chunk_size,
+        columns=None,
+        particle_type=cfg.input_particle_type,
+        range_filters=range_filters,
+    ):
+        if target_cols is None:
+            target_cols = _required_comparison_columns(
+                comparison_combinations, set(chunk.columns)
+            )
+        if chunk.empty:
             continue
-        if column not in input_df.columns:
-            raise ValueError(
-                f"Active filter for column {column!r} cannot be applied because "
-                f"column {column!r} is not present in input data."
-            )
-        if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
-            raise ValueError(
-                f"input_filter_{column} must be None or a (minimum, maximum) pair."
-            )
-        lower, upper = bounds
-        if lower is not None and upper is not None and lower > upper:
-            raise ValueError(
-                f"input_filter_{column} minimum ({lower}) exceeds maximum ({upper})."
-            )
-        before_filter = len(input_df)
-        if lower is not None:
-            input_df = input_df.loc[input_df[column] >= lower]
-        if upper is not None:
-            input_df = input_df.loc[input_df[column] <= upper]
-        _log(
-            "input",
-            f"Applied {column} range {bounds}: "
-            f"{len(input_df)}/{before_filter} particles remain.",
-        )
+        projected = chunk[target_cols]
+        del chunk
 
-    if cfg.input_particle_cap is not None:
-        before_cap = len(input_df)
-        input_df = input_df.head(cfg.input_particle_cap)
-        _log(
-            "input",
-            f"Applied particle cap={cfg.input_particle_cap}: "
-            f"{len(input_df)}/{before_cap} filtered particles retained.",
+        if cfg.input_particle_cap is not None:
+            needed = cfg.input_particle_cap - retained_count
+            if needed <= 0:
+                break
+            if len(projected) > needed:
+                projected = projected.iloc[:needed]
+
+        retained_count += len(projected)
+        filtered_chunks.append(projected)
+
+        if cfg.input_particle_cap is not None and retained_count >= cfg.input_particle_cap:
+            break
+
+    if not filtered_chunks:
+        # Validate combinations even when zero chunks match filters.
+        _validate_comparison_combinations(
+            comparison_combinations,
+            set(data_augmentation._normalize_columns(None)),
         )
+        return pd.DataFrame(columns=[_WEIGHT_COL])
+
+    input_df = pd.concat(filtered_chunks, ignore_index=True)
+    filtered_chunks.clear()
     _log(
         "input",
-        f"Selected {len(input_df)}/{initial_count} particles "
+        f"Selected {len(input_df)} particles "
         f"(type={cfg.input_particle_type!r}, cap={cfg.input_particle_cap}, "
-        f"filters={sum(bounds is not None for bounds in filters.values())}).",
+        f"cols={target_cols}).",
     )
-    return input_df.reset_index(drop=True)
+    return input_df
 
 
 def _normalize_override_key(key: object) -> tuple[int, str, str]:
@@ -431,16 +483,17 @@ def _normalize_override_key(key: object) -> tuple[int, str, str]:
 
 
 def _staging_mcpl_path(output_directory: Path, target_path: Path) -> Path:
-    """Build a temporary .mcpl.gz path inside output_directory for atomic replacement."""
     return output_directory / f".tmp_{target_path.name}"
 
 
-def _atomic_write_subsample_mcpl(sample_df, target_path: Path, output_directory: Path) -> None:
+def _atomic_write_subsample_mcpl(
+    sample_df: pd.DataFrame, target_path: Path, output_directory: Path
+) -> None:
     tmp_path = _staging_mcpl_path(output_directory, target_path)
     if tmp_path.exists():
         tmp_path.unlink()
     try:
-        data_augmentation.write_mcpl(sample_df, tmp_path, force=True)
+        data_augmentation.write_df_to_mcpl(sample_df, tmp_path, force=True)
         tmp_path.replace(target_path)
     except Exception:
         if tmp_path.exists():
@@ -472,9 +525,19 @@ def _atomic_resample_mcpl(
 
 
 def _validate_config(cfg: SweepConfig) -> None:
+    if cfg.output_directory is None:
+        raise ValueError("output_directory must not be None.")
+    if cfg.input_mcpl_path is None:
+        raise ValueError("input_mcpl_path must not be None.")
     input_path = Path(cfg.input_mcpl_path)
     if not input_path.is_file():
         raise FileNotFoundError(f"Input MCPL file does not exist: {input_path}")
+    if (
+        isinstance(cfg.input_chunk_size, bool)
+        or not isinstance(cfg.input_chunk_size, Integral)
+        or cfg.input_chunk_size <= 0
+    ):
+        raise ValueError("input_chunk_size must be a positive integer.")
     if cfg.input_particle_cap is not None and (
         isinstance(cfg.input_particle_cap, bool)
         or not isinstance(cfg.input_particle_cap, Integral)
@@ -544,7 +607,6 @@ def _fit_chain_for_size_and_method(
     method: str,
     telemetry: _TelemetryTracker | None = None,
 ) -> tuple[int, int, int]:
-    """Run initial fit and dependent kernel fits sequentially for a single (size, method) chain."""
     sample_path = output_directory / f"subsample_n{size}.mcpl.gz"
     created = 0
     skipped = 0
@@ -594,10 +656,7 @@ def _fit_chain_for_size_and_method(
         _log(
             "fits",
             f"Fitting size={size}, method={method}, kernel={kernel}; "
-            f"input={sample_path}, model={model_path}, bw_file={bw_path}, "
-            f"pt={cfg.input_particle_type!r}, J={cfg.input_j}, "
-            f"translation={cfg.input_trasl}, rotation={cfg.input_rot}, "
-            f"switch_x2z={cfg.input_switch_x2z}, fit_options={fit_options}.",
+            f"input={sample_path}, model={model_path}, bw_file={bw_path}.",
         )
         fit_start = time.perf_counter()
         try:
@@ -639,54 +698,23 @@ def _fit_chain_for_size_and_method(
 
 def run_sweep(cfg: SweepConfig) -> SweepReport:
     _validate_config(cfg)
-    telemetry = _TelemetryTracker(poll_interval=cfg.memory_poll_interval)
     total_start = time.perf_counter()
 
     comparison_combinations = _comparison_combinations(cfg)
-    input_path = Path(cfg.input_mcpl_path)
-    output_directory = Path(cfg.output_directory)
+    input_path = Path(cfg.input_mcpl_path)  # type: ignore[arg-type]
+    output_directory = Path(cfg.output_directory)  # type: ignore[arg-type]
     results_path = output_directory / cfg.results_filename
-
-    active_filters = {
-        column: bounds
-        for column, bounds in _input_filters(cfg).items()
-        if bounds is not None
-    }
-    _log(
-        "config",
-        f"Input={input_path.resolve()}, output={output_directory.resolve()}, "
-        f"results={results_path.name}, particle_type={cfg.input_particle_type!r}, "
-        f"cap={cfg.input_particle_cap}, filters={active_filters or 'none'}.",
-    )
-    geometry_setting = (
-        "automatic"
-        if cfg.input_geometry is None
-        else f"provided {type(cfg.input_geometry).__name__}"
-    )
-    _log(
-        "config",
-        f"Sweep={len(cfg.subsample_sizes)} sizes x "
-        f"{len(cfg.bandwidth_methods)} methods x {len(cfg.kernels)} kernels "
-        f"(seed={cfg.random_seed}, J={cfg.input_j}, "
-        f"geometry={geometry_setting}, translation={cfg.input_trasl}, "
-        f"rotation={cfg.input_rot}, switch_x2z={cfg.input_switch_x2z}); "
-        f"comparisons={len(comparison_combinations)} combinations, "
-        f"metrics={cfg.comparison_metrics}, "
-        f"max_workers={cfg.max_workers}.",
-    )
     output_directory.mkdir(parents=True, exist_ok=True)
 
+    telemetry_path = results_path.with_name(f"{results_path.stem}_telemetry.jsonl")
+    telemetry = _TelemetryTracker(
+        poll_interval=cfg.memory_poll_interval,
+        telemetry_path=telemetry_path,
+    )
+
     with telemetry.stage("input"):
-        _log("input", "Reading reference data.")
-        input_df = data_augmentation.read_df_from_mcpl(
-            input_path,
-            n=-1,
-        )
-        input_df = _filter_input_data(input_df, cfg)
-        _validate_comparison_combinations(
-            comparison_combinations,
-            set(input_df.columns),
-        )
+        _log("input", "Reading and filtering reference data in chunks.")
+        input_df = _load_filtered_input_df(input_path, cfg, comparison_combinations)
         if input_df.empty:
             raise ValueError("No input particles remain after filtering and applying the cap.")
         resample_size = len(input_df)
@@ -697,7 +725,6 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                     f"Subsample size {size} exceeds the selected input size {resample_size}."
                 )
 
-    # Create all requested subsamples before fitting any models.
     with telemetry.stage("subsamples"):
         _log("subsamples", "Generating requested subsamples.")
         subsamples_created = 0
@@ -709,17 +736,13 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                 _log("subsamples", f"Skipping existing subsample: {sample_path}")
                 continue
             sample_seed = cfg.random_seed + size_index
-            _log(
-                "subsamples",
-                f"Creating size={size} from {resample_size} particles without replacement; "
-                f"random_state={sample_seed}, output={sample_path}.",
-            )
             sample_df = input_df.sample(
                 n=size,
                 replace=False,
                 random_state=sample_seed,
             )
             _atomic_write_subsample_mcpl(sample_df, sample_path, output_directory)
+            del sample_df
             subsamples_created += 1
             _log("subsamples", f"Finished: {sample_path}")
         _log(
@@ -727,9 +750,6 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
             f"Done: {subsamples_created} created, {subsamples_skipped} already present.",
         )
 
-    # Each (size, method) chain runs sequentially across kernels so later kernels
-    # can reuse bandwidths from earlier fits in that same chain, while distinct
-    # (size, method) chains can run in parallel.
     with telemetry.stage("fits"):
         _log("fits", "Fitting requested models.")
         fits_created = 0
@@ -744,11 +764,7 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
         if cfg.max_workers == 1:
             for size, method in fit_chains:
                 c, s, f = _fit_chain_for_size_and_method(
-                    cfg,
-                    output_directory,
-                    size,
-                    method,
-                    telemetry=telemetry,
+                    cfg, output_directory, size, method, telemetry=telemetry
                 )
                 fits_created += c
                 fits_skipped += s
@@ -758,11 +774,7 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                 futures = [
                     executor.submit(
                         _fit_chain_for_size_and_method,
-                        cfg,
-                        output_directory,
-                        size,
-                        method,
-                        telemetry,
+                        cfg, output_directory, size, method, telemetry,
                     )
                     for size, method in fit_chains
                 ]
@@ -778,7 +790,6 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
             f"{fits_failed} failed.",
         )
 
-    # Resample every fitted model only after the fit phase has completed.
     with telemetry.stage("resampling"):
         _log("resampling", "Resampling fitted models.")
         resamples_created = 0
@@ -792,26 +803,11 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                     resample_path = output_directory / f"{stem}_resampled.mcpl.gz"
                     if resample_path.is_file():
                         resamples_skipped += 1
-                        _log(
-                            "resampling",
-                            f"Skipping existing resample: size={size}, method={method}, "
-                            f"kernel={kernel}, file={resample_path}.",
-                        )
                         continue
                     if not model_path.is_file():
                         resamples_failed += 1
-                        _log(
-                            "resampling",
-                            f"WARNING: Skipping resample for size={size}, method={method}, "
-                            f"kernel={kernel}; model file missing: {model_path}",
-                        )
+                        _log("resampling", f"WARNING: Model file missing: {model_path}")
                         continue
-                    _log(
-                        "resampling",
-                        f"Resampling size={size}, method={method}, kernel={kernel}; "
-                        f"model={model_path}, amount={resample_size}, "
-                        f"output={resample_path}.",
-                    )
                     resample_start = time.perf_counter()
                     try:
                         _atomic_resample_mcpl(
@@ -822,103 +818,71 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                         )
                     except Exception as exc:
                         resamples_failed += 1
-                        telemetry.record_task(
-                            f"resample:{stem}", time.perf_counter() - resample_start
-                        )
-                        _log(
-                            "resampling",
-                            f"WARNING: Resample failed for size={size}, method={method}, "
-                            f"kernel={kernel}: {exc}",
-                        )
+                        telemetry.record_task(f"resample:{stem}", time.perf_counter() - resample_start)
+                        _log("resampling", f"WARNING: Resample failed for {stem}: {exc}")
                         continue
                     resample_elapsed = time.perf_counter() - resample_start
                     telemetry.record_task(f"resample:{stem}", resample_elapsed)
                     resamples_created += 1
-                    _log("resampling", f"Finished: {resample_path} ({resample_elapsed:.3f}s)")
-        _log(
-            "resampling",
-            f"Done: {resamples_created} generated, {resamples_skipped} already present, "
-            f"{resamples_failed} skipped/failed.",
-        )
 
-    # Stream results through data_comparison, which skips rows already in CSV.
     with telemetry.stage("comparison"):
-        _log(
-            "comparison",
-            f"Comparing {len(cfg.subsample_sizes)} sizes across "
-            f"{len(cfg.bandwidth_methods) * len(cfg.kernels)} method/kernel pairs.",
-        )
+        available_pivots: list[tuple[Path, dict[str, object]]] = []
         for method in cfg.bandwidth_methods:
             for kernel in cfg.kernels:
-                available_pivots: list[tuple[int, Path]] = []
                 for size in cfg.subsample_sizes:
                     resample_path = (
                         output_directory
                         / f"{_model_name(size, method, kernel)}_resampled.mcpl.gz"
                     )
                     if resample_path.is_file():
-                        available_pivots.append((size, resample_path))
+                        available_pivots.append(
+                            (
+                                resample_path,
+                                {
+                                    "subsample_size": size,
+                                    "bandwidth_method": method,
+                                    "kernel": kernel,
+                                },
+                            )
+                        )
                     else:
                         _log(
                             "comparison",
-                            f"WARNING: Excluding missing resampled pivot for "
-                            f"size={size}, method={method}, kernel={kernel}: {resample_path}",
+                            f"WARNING: Excluding missing resampled pivot: {resample_path}",
                         )
 
-                if not available_pivots:
-                    _log(
-                        "comparison",
-                        f"WARNING: No resampled pivot files available for "
-                        f"method={method}, kernel={kernel}; skipping comparison batch.",
-                    )
-                    continue
-
-                pivot_sizes = [size for size, _ in available_pivots]
-                resample_paths = [path for _, path in available_pivots]
-                _log(
-                    "comparison",
-                    f"Comparing method={method}, kernel={kernel}, "
-                    f"pivot_sizes={pivot_sizes}, reference_size={resample_size}; "
-                    f"combinations={len(comparison_combinations)} "
-                    f"(univariate + pairs + extra), "
-                    f"metrics={cfg.comparison_metrics}, "
-                    f"max_workers={cfg.max_workers}, "
-                    f"resample_files={resample_paths}.",
-                )
-                data_comparison.evaluate_pivots_against_reference(
-                    pivot_dfs=data_augmentation.iter_dfs_from_mcpl(resample_paths),
-                    reference_df=input_df,
-                    columns=comparison_combinations,
-                    metrics=cfg.comparison_metrics,
-                    pivot_as_q=True,
-                    scaling_factor=cfg.comparison_scaling_factor,
-                    max_workers=cfg.max_workers,
-                    verbose=cfg.comparison_verbose,
-                    csv_path=results_path,
-                    csv_metadata=[
-                        {
-                            "subsample_size": size,
-                            "bandwidth_method": method,
-                            "kernel": kernel,
-                        }
-                        for size in pivot_sizes
-                    ],
-                )
+        if available_pivots:
+            resample_paths = [p for p, _ in available_pivots]
+            pivot_meta = [m for _, m in available_pivots]
+            data_comparison.evaluate_pivots_against_reference(
+                pivot_dfs=data_augmentation.iter_dfs_from_mcpl(
+                    resample_paths,
+                    columns=set(input_df.columns),
+                    chunk_size=cfg.input_chunk_size,
+                ),
+                reference_df=input_df,
+                columns=comparison_combinations,
+                metrics=cfg.comparison_metrics,
+                pivot_as_q=True,
+                scaling_factor=cfg.comparison_scaling_factor,
+                max_workers=cfg.max_workers,
+                verbose=cfg.comparison_verbose,
+                csv_path=results_path,
+                csv_metadata=pivot_meta,
+            )
+        else:
+            _log("comparison", "WARNING: No resampled pivot files available.")
 
     telemetry.timings_seconds["total"] = time.perf_counter() - total_start
     peak_bytes = telemetry.peak_memory_bytes()
     with _METRICS_LOCK:
         telemetry.peak_memory_by_stage_bytes["total"] = peak_bytes
+    telemetry.write_summary_line("total", telemetry.timings_seconds["total"], peak_bytes)
     _log(
         "telemetry",
         f"Total time={telemetry.timings_seconds['total']:.3f}s; "
         f"peak RSS={_format_bytes(peak_bytes)}.",
     )
-    _log(
-        "results",
-        f"Incremental comparison results are in {results_path}.",
-    )
-    _log("complete", f"Sweep complete. Results: {results_path.resolve()}")
     return SweepReport(
         results_path,
         timings_seconds=telemetry.timings_seconds,

@@ -49,16 +49,25 @@ def _sort_for_plot(series: pd.DataFrame, x_axis: str) -> pd.DataFrame:
 def _format_series_label(
     dimension_columns: Sequence[str],
     values: tuple[Any, ...],
-    compact: bool,
 ) -> str:
-    if not compact:
-        return " | ".join(
-            f"{dim}={val}" for dim, val in zip(dimension_columns, values)
-        )
-    # Omit redundant label parts when a dimension has only one distinct value in the plot.
+    return " | ".join(f"{dim}={val}" for dim, val in zip(dimension_columns, values))
+
+
+def _format_context_subtitle(
+    selected: pd.DataFrame,
+    dimension_columns: Sequence[str],
+    varying_dims: Sequence[str],
+) -> str:
+    """Summarize fixed/constant dimensions (such as `columns` and `metric`) shown in the plot."""
+    varying_set = set(varying_dims)
+    priority = [d for d in ("columns", "metric") if d in dimension_columns and d not in varying_set]
+    others = [d for d in dimension_columns if d not in varying_set and d not in priority]
+
     parts: list[str] = []
-    for dim, val in zip(dimension_columns, values):
-        parts.append(f"{dim}={val}")
+    for dim in [*priority, *others]:
+        unique_vals = selected[dim].unique().tolist()
+        if len(unique_vals) == 1:
+            parts.append(f"{dim}={unique_vals[0]}")
     return " | ".join(parts)
 
 
@@ -111,7 +120,6 @@ def filter_comparison_results(
     for dimension, selection in active_filters.items():
         allowed = _selection_values(selection)
         matched = selected[dimension].isin(allowed)
-        # Support numeric vs string comparisons cleanly when filters come from config/CLI
         if not matched.any() and pd.api.types.is_numeric_dtype(selected[dimension]):
             numeric_vals = []
             for item in allowed:
@@ -135,42 +143,18 @@ def filter_comparison_results(
     return selected
 
 
-def plot_comparison_results(
-    csv_path: str | Path,
+def _plot_from_dataframe(
+    selected: pd.DataFrame,
+    dimension_columns: Sequence[str],
     *,
     value_column: ValueColumn = "norm01",
     x_axis: str = "subsample_size",
-    filters: Mapping[str, Any] | None = None,
     ax: Axes | None = None,
     style: PlotStyle | None = None,
     figsize: tuple[float, float] | None = None,
     marker: str | None = None,
     title: str | None = None,
 ) -> tuple[Figure, Axes]:
-    """Plot ``raw`` or ``norm01`` comparison values from a sweep results CSV.
-
-    Parameters
-    ----------
-    csv_path:
-        Path to the CSV produced by ``evaluate_pivots_against_reference``.
-    value_column:
-        Which value column to plot on the y-axis: ``"norm01"`` (default) or ``"raw"``.
-    x_axis:
-        Dimension column to place on the x-axis (default ``"subsample_size"``).
-    filters:
-        Mapping of dimension column names to a single value or iterable of allowed values.
-    ax:
-        Optional existing Matplotlib ``Axes`` to draw into.
-    style:
-        Optional ``PlotStyle`` dataclass configuring line/grid/legend appearance.
-    figsize, marker, title:
-        Convenience overrides applied on top of ``style`` / defaults.
-
-    Returns
-    -------
-    tuple[Figure, Axes]
-        The Matplotlib figure and axes without calling ``plt.show()``.
-    """
     if value_column not in _VALID_VALUE_COLUMNS:
         raise ValueError(
             f"Invalid value_column={value_column!r}; expected one of {_VALID_VALUE_COLUMNS!r}."
@@ -180,15 +164,6 @@ def plot_comparison_results(
     resolved_figsize = figsize if figsize is not None else base_style.figsize
     resolved_marker = marker if marker is not None else base_style.marker
 
-    results = load_comparison_csv(csv_path)
-    selected = filter_comparison_results(results, x_axis=x_axis, filters=filters)
-
-    dimension_columns = [
-        col
-        for col in results.columns
-        if col not in _RESERVED_NON_DIM_COLUMNS.union({x_axis})
-    ]
-    # Only include dimensions in series labels that still vary across the filtered rows.
     varying_dims = [
         col for col in dimension_columns if selected[col].nunique(dropna=False) > 1
     ]
@@ -202,9 +177,7 @@ def plot_comparison_results(
         grouped = selected.groupby(varying_dims, dropna=False, sort=False)
         for group_key, series in grouped:
             values = group_key if isinstance(group_key, tuple) else (group_key,)
-            label = _format_series_label(
-                varying_dims, values, compact=base_style.compact_labels
-            )
+            label = _format_series_label(varying_dims, values)
             ordered = _sort_for_plot(series, x_axis)
             ax.plot(
                 ordered[x_axis],
@@ -218,6 +191,7 @@ def plot_comparison_results(
         ax.legend(title=base_style.legend_title)
     else:
         ordered = _sort_for_plot(selected, x_axis)
+        single_label = _format_context_subtitle(selected, dimension_columns, [])
         ax.plot(
             ordered[x_axis],
             ordered[value_column],
@@ -225,7 +199,14 @@ def plot_comparison_results(
             linestyle=base_style.linestyle,
             linewidth=base_style.linewidth,
             alpha=base_style.alpha,
+            label=single_label or None,
         )
+        if single_label:
+            ax.legend(title=base_style.legend_title)
+
+    context = _format_context_subtitle(selected, dimension_columns, varying_dims)
+    base_title = title if title is not None else f"{value_column} by {x_axis}"
+    full_title = f"{base_title}\n[{context}]" if context else base_title
 
     y_label = (
         "Normalized dissimilarity [0, 1]"
@@ -234,10 +215,43 @@ def plot_comparison_results(
     )
     ax.set_xlabel(x_axis)
     ax.set_ylabel(y_label)
-    ax.set_title(title if title is not None else f"{value_column} by {x_axis}")
+    ax.set_title(full_title)
     ax.grid(True, alpha=base_style.grid_alpha)
     figure.tight_layout()
     return figure, ax
+
+
+def plot_comparison_results(
+    csv_path: str | Path,
+    *,
+    value_column: ValueColumn = "norm01",
+    x_axis: str = "subsample_size",
+    filters: Mapping[str, Any] | None = None,
+    ax: Axes | None = None,
+    style: PlotStyle | None = None,
+    figsize: tuple[float, float] | None = None,
+    marker: str | None = None,
+    title: str | None = None,
+) -> tuple[Figure, Axes]:
+    """Plot ``raw`` or ``norm01`` comparison values from a sweep results CSV."""
+    results = load_comparison_csv(csv_path)
+    selected = filter_comparison_results(results, x_axis=x_axis, filters=filters)
+    dimension_columns = [
+        col
+        for col in results.columns
+        if col not in _RESERVED_NON_DIM_COLUMNS.union({x_axis})
+    ]
+    return _plot_from_dataframe(
+        selected,
+        dimension_columns,
+        value_column=value_column,
+        x_axis=x_axis,
+        ax=ax,
+        style=style,
+        figsize=figsize,
+        marker=marker,
+        title=title,
+    )
 
 
 def plot_raw_and_norm01(
@@ -248,26 +262,34 @@ def plot_raw_and_norm01(
     style: PlotStyle | None = None,
 ) -> tuple[Figure, tuple[Axes, Axes]]:
     """Plot ``raw`` and ``norm01`` side-by-side in a two-panel figure."""
+    results = load_comparison_csv(csv_path)
+    selected = filter_comparison_results(results, x_axis=x_axis, filters=filters)
+    dimension_columns = [
+        col
+        for col in results.columns
+        if col not in _RESERVED_NON_DIM_COLUMNS.union({x_axis})
+    ]
+
     base_style = style if style is not None else PlotStyle(figsize=(14.0, 5.5))
     fig, (ax_raw, ax_norm) = plt.subplots(
         nrows=1,
         ncols=2,
         figsize=(max(base_style.figsize[0], 12.0), base_style.figsize[1]),
     )
-    plot_comparison_results(
-        csv_path,
+    _plot_from_dataframe(
+        selected,
+        dimension_columns,
         value_column="raw",
         x_axis=x_axis,
-        filters=filters,
         ax=ax_raw,
         style=base_style,
         title=f"raw by {x_axis}",
     )
-    plot_comparison_results(
-        csv_path,
+    _plot_from_dataframe(
+        selected,
+        dimension_columns,
         value_column="norm01",
         x_axis=x_axis,
-        filters=filters,
         ax=ax_norm,
         style=base_style,
         title=f"norm01 by {x_axis}",

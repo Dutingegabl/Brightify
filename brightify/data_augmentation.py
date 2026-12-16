@@ -34,7 +34,7 @@ from typing import Union
 
 # ----- CONSTANTS -----
 
-DEFAULT_COLUMNS_ORDER = ["ekin",
+ALL_MCPL_COLS_ORDERED = ["ekin",
                    "pdgcode",
                    "x",
                    "y",
@@ -49,7 +49,12 @@ DEFAULT_COLUMNS_ORDER = ["ekin",
                    "polz",
                    "userflags"]
 
-DEFAULT_COLUMNS_VALUES = {
+ALL_MCPL_COLS_SET = {
+    "ekin", "pdgcode", "x", "y", "z", "ux", "uy", "uz",
+    "weight", "time", "polx", "poly", "polz", "userflags",
+}
+
+ALL_MCPL_COLS_DEFAULT_VALUES = {
     "ekin": 0.0,
     "pdgcode": 2112, # neutron
     "x": 0.0,
@@ -66,7 +71,7 @@ DEFAULT_COLUMNS_VALUES = {
     "userflags": None,
 }
 
-DEFAULT_COLUMNS_ALIASES_LOWERCASE = {
+ALL_MCPL_COLS_ALIASES = {
     "ekin": ["ekin", "e", "energy", "ekin_mev", "e_mev", "energy_mev", "mev"],
     "pdgcode": ["pdgcode", "pdg_code", "pdg", "pid", "p_id", "particle_id", "id", "particle", "kf"],
     "x": ["x", "pos_x", "posx", "x_pos", "xpos"],
@@ -82,6 +87,8 @@ DEFAULT_COLUMNS_ALIASES_LOWERCASE = {
     "polz": ["polz", "pol_z", "z_pol", "zpol"],
     "userflags": ["userflags", "user", "flags", "flag", "usr", "f"]
 }
+
+_PARTICLE_CODES = {"n": 2112, "e": 11, "p": 2212}
 
 # ----- GENERAL -----
 
@@ -248,7 +255,7 @@ def homogenize_df(
     """Normalize column names and fill standard MCPL fields.
 
     Explicit renaming from ``explanation`` is applied first. Remaining names
-    are matched case-insensitively against ``DEFAULT_COLUMNS_ALIASES_LOWERCASE``.
+    are matched case-insensitively against ``ALL_MCPL_COLS_ALIASES``.
     Columns that are neither standard fields nor explicitly exempted are dropped.
 
     Parameters
@@ -260,7 +267,7 @@ def homogenize_df(
     exempt_columns : iterable of object, optional
         Additional names to retain after normalization.
     fill_defaults : bool, default True
-        Add missing standard MCPL columns using ``DEFAULT_COLUMNS_VALUES``.
+        Add missing standard MCPL columns using ``ALL_MCPL_COLS_DEFAULT_VALUES``.
     inplace : bool, default False
         Rename and filter ``data`` itself instead of operating on a copy.
 
@@ -292,7 +299,7 @@ def homogenize_df(
     rename_map = {}
 
     alias_to_standard = {}
-    for std_col, aliases in DEFAULT_COLUMNS_ALIASES_LOWERCASE.items():
+    for std_col, aliases in ALL_MCPL_COLS_ALIASES.items():
         for alias in aliases:
             alias_to_standard[alias.lower()] = std_col
 
@@ -316,7 +323,7 @@ def homogenize_df(
     # Normalize the spelling of standard names after explicit/automatic renaming.
     standard_name_map = {
         str(column).lower(): str(column)
-        for column in DEFAULT_COLUMNS_VALUES
+        for column in ALL_MCPL_COLS_DEFAULT_VALUES
     }
     standard_columns_rename = {
         column: standard_name_map[str(column).lower()]
@@ -332,7 +339,7 @@ def homogenize_df(
             f"Multiple source columns normalize to the same name: {duplicate_columns!r}"
         )
 
-    valid_standard_cols = set(DEFAULT_COLUMNS_VALUES)
+    valid_standard_cols = set(ALL_MCPL_COLS_DEFAULT_VALUES)
     cols_to_keep = [
         col for col in df.columns
         if col in valid_standard_cols or str(col).lower() in exempt_lower
@@ -344,139 +351,213 @@ def homogenize_df(
     
     # Fill missing standard columns using scalar broadcasting (saves massive RAM)
     if fill_defaults:
-        for std_col, default in DEFAULT_COLUMNS_VALUES.items():
+        for std_col, default in ALL_MCPL_COLS_DEFAULT_VALUES.items():
             if std_col not in df.columns:
                 df[std_col] = default  # Scalar assignment avoids np.full() memory allocation
                     
     return df
 
 # ----- 1. -----
-def read_df_from_mcpl(
-    mcpl_file_path,
-    n: int = -1,
-    columns: set = {
-        "ekin", "pdgcode", "x", "y", "z", "ux", "uy", "uz",
-        "weight", "time", "polx", "poly", "polz", "userflags",
-    },
-) -> pd.DataFrame:
-    """Read particles from an MCPL file into a DataFrame.
-
-    Parameters
-    ----------
-    mcpl_file_path : str or pathlib.Path
-        MCPL file to read.
-    n : int, default -1
-        Maximum particle count. ``-1`` reads the complete file.
-    columns : iterable of str, optional
-        MCPL fields to include. Unknown fields raise ``ValueError``.
-
-    Returns
-    -------
-    pandas.DataFrame
-        Requested fields in ``DEFAULT_COLUMNS_ORDER`` order.
-    """
-    if isinstance(n, bool) or not isinstance(n, Integral) or n < -1:
-        raise ValueError("n must be -1 or a non-negative integer.")
-    n = int(n)
-    if columns is None:
-        columns = set(DEFAULT_COLUMNS_ORDER)
-    elif isinstance(columns, str):
-        columns = {columns}
-    else:
-        columns = set(columns)
-    unknown = columns.difference(DEFAULT_COLUMNS_ORDER)
-    if unknown:
-        raise ValueError(f"Unknown MCPL columns: {sorted(unknown)!r}")
-    columns = sorted(columns, key=DEFAULT_COLUMNS_ORDER.index)
-    if n == 0:
-        return pd.DataFrame(columns=columns)
-    blocklength = 100_000 if n == -1 else max(1, min(n, 100_000))
-    gen_file = mcpl.MCPLFile(str(Path(mcpl_file_path).absolute()), blocklength=blocklength)
-    datas = []
-    for i, p in enumerate(gen_file.particle_blocks):
-        mapping = {
-            "ekin": p.ekin,  # Kinetic energy
-            "pdgcode": p.pdgcode,  # Particle PDG code
-            "x": p.x,  # x-position
-            "y": p.y,  # y-position
-            "z": p.z,  # z-position
-            "ux": p.ux,  # Velocity in x-direction
-            "uy": p.uy,  # Velocity in y-direction
-            "uz": p.uz,  # Velocity in z-direction
-            "weight": p.weight,  # Weight of the particle
-            "time": p.time,
-            "polx": p.polx,
-            "poly": p.poly,
-            "polz": p.polz,
-            "userflags": p.userflags,
-            }
-        data = pd.DataFrame({col:mapping[col] for col in columns if col in mapping.keys()})
-        datas.append(data)
-        if n != -1 and (i + 1) * blocklength >= n:
-            break
-    if not datas:
-        return pd.DataFrame(columns=columns)
-    data = pd.concat(datas, ignore_index=True)
-    if n != -1 and len(data) > n:
-        data = data[:n]
-    return data
-
 
 FilePathLike = Union[str, Path]
 NInput = Union[int, Sequence[int], Iterable[int]]
 
+def _normalize_columns(columns) -> list[str]:
+    if columns is None:
+        col_set = ALL_MCPL_COLS_SET
+    elif isinstance(columns, str):
+        col_set = {columns}
+    else:
+        col_set = set(columns)
+    unknown = col_set.difference(ALL_MCPL_COLS_SET)
+    if unknown:
+        raise ValueError(f"Unknown MCPL columns: {sorted(unknown)!r}")
+    return sorted(col_set, key=ALL_MCPL_COLS_ORDERED.index)
+
+
+def _validate_filter_args(
+    particle_type: str | None,
+    range_filters: dict[str, tuple[float | None, float | None] | None] | None,
+) -> set[str]:
+    extra_cols: set[str] = set()
+    if particle_type is not None:
+        if particle_type not in _PARTICLE_CODES:
+            raise ValueError("particle_type must be one of 'n', 'e', or 'p'.")
+        extra_cols.add("pdgcode")
+    if range_filters is not None:
+        if not isinstance(range_filters, dict):
+            raise TypeError("range_filters must be a dict or None.")
+        for column, bounds in range_filters.items():
+            if column not in ALL_MCPL_COLS_ORDERED:
+                raise ValueError(f"Unknown filter column: {column!r}")
+            if bounds is None:
+                continue
+            if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
+                raise ValueError(f"Filter for {column!r} must be None or a (min, max) pair.")
+            lower, upper = bounds
+            if lower is not None and upper is not None and lower > upper:
+                raise ValueError(
+                    f"Filter minimum ({lower}) exceeds maximum ({upper}) for {column!r}."
+                )
+            extra_cols.add(column)
+    return extra_cols
+
+
+def _apply_chunk_filters(
+    df: pd.DataFrame,
+    particle_type: str | None = None,
+    range_filters: dict[str, tuple[float | None, float | None] | None] | None = None,
+) -> pd.DataFrame:
+    if df.empty:
+        return df
+    if particle_type is not None:
+        df = df.loc[df["pdgcode"] == _PARTICLE_CODES[particle_type]]
+    if range_filters and not df.empty:
+        for column, bounds in range_filters.items():
+            if bounds is None or df.empty:
+                continue
+            lower, upper = bounds
+            if lower is not None:
+                df = df.loc[df[column] >= lower]
+            if upper is not None:
+                df = df.loc[df[column] <= upper]
+    return df
+
+
+def _block_to_df(p, ordered_cols: list[str]) -> pd.DataFrame:
+    mapping = {
+        "ekin": p.ekin,
+        "pdgcode": p.pdgcode,
+        "x": p.x,
+        "y": p.y,
+        "z": p.z,
+        "ux": p.ux,
+        "uy": p.uy,
+        "uz": p.uz,
+        "weight": p.weight,
+        "time": p.time,
+        "polx": p.polx,
+        "poly": p.poly,
+        "polz": p.polz,
+        "userflags": p.userflags,
+    }
+    return pd.DataFrame({col: mapping[col] for col in ordered_cols})
+
+
+def iter_df_chunks_from_mcpl(
+    mcpl_file_path: FilePathLike,
+    n: int = -1,
+    chunk_size: int = 100_000,
+    columns: Iterable[str] | str | None = None,
+    particle_type: str | None = None,
+    range_filters: dict[str, tuple[float | None, float | None] | None] | None = None,
+) -> Iterator[pd.DataFrame]:
+    """Yield filtered chunks projected back to requested ``columns``."""
+    if isinstance(n, bool) or not isinstance(n, Integral) or n < -1:
+        raise ValueError("n must be -1 or a non-negative integer.")
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, Integral) or chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer.")
+
+    n = int(n)
+    chunk_size = int(chunk_size)
+    output_cols = _normalize_columns(columns)
+    extra_filter_cols = _validate_filter_args(particle_type, range_filters)
+    read_cols = _normalize_columns(set(output_cols) | extra_filter_cols)
+
+    if n == 0:
+        return
+
+    blocklength = chunk_size if n == -1 else max(1, min(n, chunk_size))
+    gen_file = mcpl.MCPLFile(str(Path(mcpl_file_path).absolute()), blocklength=blocklength)
+
+    emitted = 0
+    for p in gen_file.particle_blocks:
+        df = _block_to_df(p, read_cols)
+        df = _apply_chunk_filters(df, particle_type=particle_type, range_filters=range_filters)
+        if df.empty:
+            continue
+        df = df[output_cols]
+        if n != -1:
+            remaining = n - emitted
+            if remaining <= 0:
+                break
+            if len(df) > remaining:
+                df = df.iloc[:remaining]
+        df = df.reset_index(drop=True)
+        emitted += len(df)
+        yield df
+        if n != -1 and emitted >= n:
+            break
+
+
+def read_df_from_mcpl(
+    mcpl_file_path,
+    n: int = -1,
+    columns: set = ALL_MCPL_COLS_SET,
+    chunk_size: int = 100_000,
+    particle_type: str | None = None,
+    range_filters: dict[str, tuple[float | None, float | None] | None] | None = None,
+) -> pd.DataFrame:
+    """Read particles from an MCPL file into a single DataFrame."""
+    ordered_cols = _normalize_columns(columns)
+    if isinstance(n, bool) or not isinstance(n, Integral) or n < -1:
+        raise ValueError("n must be -1 or a non-negative integer.")
+    if int(n) == 0:
+        return pd.DataFrame(columns=ordered_cols)
+
+    datas = list(
+        iter_df_chunks_from_mcpl(
+            mcpl_file_path,
+            n=int(n),
+            chunk_size=chunk_size,
+            columns=ordered_cols,
+            particle_type=particle_type,
+            range_filters=range_filters,
+        )
+    )
+    if not datas:
+        return pd.DataFrame(columns=ordered_cols)
+    merged = pd.concat(datas, ignore_index=True)
+    datas.clear()
+    return merged
+
+
 def iter_dfs_from_mcpl(
     mcpl_file_paths: Iterable[FilePathLike],
     n: NInput = -1,
-    columns: set = {"ekin","pdgcode","x","y","z","ux","uy","uz","weight","time","polx","poly","polz","userflags"},
+    columns: set = ALL_MCPL_COLS_SET,
+    chunk_size: int = 100_000,
+    particle_type: str | None = None,
+    range_filters: dict[str, tuple[float | None, float | None] | None] | None = None,
 ) -> Iterator[pd.DataFrame]:
-    """Lazily yield a DataFrame for each MCPL file path in ``mcpl_file_paths``.
-
-    Parameters
-    ----------
-    mcpl_file_paths : iterable of str or pathlib.Path
-        MCPL files to process from start to finish in the supplied order.
-    n : int or iterable of int, default -1
-        One maximum particle count for every file, or a matching count for each
-        file. ``-1`` reads every particle in a file.
-    columns : iterable of str, optional
-        MCPL fields included in every yielded DataFrame.
-
-    Yields
-    -------
-    pandas.DataFrame
-        The particles read from the next file.
-
-    Raises
-    ------
-    ValueError
-        If the paths or per-file counts are invalid or counts do not match.
-    """
+    """Lazily yield a DataFrame for each MCPL file path in ``mcpl_file_paths``."""
     if isinstance(mcpl_file_paths, (str, bytes)) or not isinstance(mcpl_file_paths, Iterable):
         raise ValueError("mcpl_file_paths must be an iterable of file paths.")
-    per_file_n_mode = not isinstance(n, (Integral, bool)) and not isinstance(n, (str, bytes)) and isinstance(n, Iterable)
+    per_file_n_mode = (
+        not isinstance(n, (Integral, bool))
+        and not isinstance(n, (str, bytes))
+        and isinstance(n, Iterable)
+    )
     if not per_file_n_mode and (isinstance(n, bool) or not isinstance(n, Integral)):
         raise ValueError("n must be an int or an iterable of ints.")
+
     n_iter: Iterator[int] | None = None
     if per_file_n_mode:
         if isinstance(n, Sequence):
             n_list = list(n)
             for val in n_list:
-                if isinstance(val, bool) or not isinstance(val, Integral):
-                    raise ValueError(f"Each entry in n must be an int, got {val!r}.")
-                if val < -1:
-                    raise ValueError(f"n must be -1 or a non-negative integer, got {val}.")
+                if isinstance(val, bool) or not isinstance(val, Integral) or val < -1:
+                    raise ValueError(f"Each entry in n must be -1 or a non-negative int, got {val!r}.")
             n_iter = iter(n_list)
         else:
             def _validated_n_gen() -> Iterator[int]:
                 for val in n:  # type: ignore[union-attr]
-                    if isinstance(val, bool) or not isinstance(val, Integral):
-                        raise ValueError(f"Each entry in n must be an int, got {val!r}.")
-                    if val < -1:
-                        raise ValueError(f"n must be -1 or a non-negative integer, got {val}.")
+                    if isinstance(val, bool) or not isinstance(val, Integral) or val < -1:
+                        raise ValueError(f"Each entry in n must be -1 or a non-negative int, got {val!r}.")
                     yield int(val)
             n_iter = _validated_n_gen()
-    col_set = {columns} if isinstance(columns, str) else set(columns)
+
+    ordered_cols = _normalize_columns(columns)
     for file_path in mcpl_file_paths:
         if per_file_n_mode:
             assert n_iter is not None
@@ -485,10 +566,18 @@ def iter_dfs_from_mcpl(
             except StopIteration as exc:
                 raise ValueError("n iterable has fewer elements than mcpl_file_paths.") from exc
         else:
-            file_n = n  # type: ignore[assignment]
+            file_n = int(n)  # type: ignore[arg-type]
         if file_n < -1:
             raise ValueError(f"n must be -1 or a non-negative integer, got {file_n}.")
-        yield read_df_from_mcpl(file_path, n=file_n, columns=col_set)
+        yield read_df_from_mcpl(
+            file_path,
+            n=file_n,
+            columns=ordered_cols,
+            chunk_size=chunk_size,
+            particle_type=particle_type,
+            range_filters=range_filters,
+        )
+
     if per_file_n_mode:
         assert n_iter is not None
         try:
@@ -497,9 +586,8 @@ def iter_dfs_from_mcpl(
         except StopIteration:
             pass
 
-
 # ----- 2. -----
-def write_mcpl(
+def write_df_to_mcpl(
     data: pd.DataFrame,
     mcpl_file_path,
     double_prec: bool = False,
@@ -511,7 +599,7 @@ def write_mcpl(
     ----------
     data : pandas.DataFrame
         Particle records. Supported fields are listed in
-        ``DEFAULT_COLUMNS_VALUES``.
+        ``ALL_MCPL_COLS_DEFAULT_VALUES``.
     mcpl_file_path : str or pathlib.Path
         Destination MCPL path.
     double_prec : bool, default False
@@ -521,7 +609,7 @@ def write_mcpl(
 
     Notes
     -----
-    Missing standard fields are populated from ``DEFAULT_COLUMNS_VALUES``.
+    Missing standard fields are populated from ``ALL_MCPL_COLS_DEFAULT_VALUES``.
     Missing polarization and user-flag fields are passed as ``None``.
     KDSource/MCPL may reject invalid energies or unnormalized direction vectors.
     """
@@ -533,7 +621,7 @@ def write_mcpl(
         raise TypeError("force must be a bool.")
     write_data = dict()
     N = len(data)
-    for col, default in DEFAULT_COLUMNS_VALUES.items():
+    for col, default in ALL_MCPL_COLS_DEFAULT_VALUES.items():
         if col in data.columns:
             write_data[col] = data[col]
         elif default is not None:
@@ -542,16 +630,6 @@ def write_mcpl(
             write_data[col] = None
     # call the write_mcpl method using the process_func wrapper to avoid kernel crash and see reasons for failure (e.g. bad columns, negative energy etc.)
     process_func(kds.write_mcpl, filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
-
-
-def write_df_to_mcpl(
-    data: pd.DataFrame,
-    mcpl_file_path,
-    double_prec: bool = False,
-    force: bool = False,
-) -> None:
-    """Compatibility wrapper for :func:`write_mcpl`."""
-    return write_mcpl(data, mcpl_file_path, double_prec=double_prec, force=force)
 
 
 # ----- 3. -----
