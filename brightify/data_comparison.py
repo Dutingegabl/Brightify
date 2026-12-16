@@ -24,6 +24,7 @@ import re
 import sys
 import threading
 from typing import IO
+from queue import Queue
 
 import numpy as np
 import pandas as pd
@@ -125,14 +126,16 @@ def _log_comparison_progress(
     verbose: bool,
     message: str,
     lock: threading.Lock | None = None,
+    worker: int | None = None,
 ) -> None:
-    """Log progress messages safely across threads when verbose mode is enabled."""
     if verbose:
+        worker_prefix = f"[w{worker}]" if worker is not None else ""
+        line = f"[Comparison]{worker_prefix} {message}"
         if lock is not None:
             with lock:
-                print(f"[Comparison] {message}", flush=True)
+                print(line, flush=True)
         else:
-            print(f"[Comparison] {message}", flush=True)
+            print(line, flush=True)
 
 
 def _csv_cell(value: object) -> str:
@@ -1335,10 +1338,10 @@ def _evaluate_combos_with_cache(
 ) -> MetricResult:
     results: MetricResult = {}
     for combo_index, combo in enumerate(combos, start=1):
-        _log_comparison_progress(
-            verbose,
-            f"{metric_name}: comparing combination {combo_index}/{len(combos)} {combo!r}.",
-        )
+        # _log_comparison_progress(
+        #     verbose,
+        #     f"{metric_name}: comparing combination {combo_index}/{len(combos)} {combo!r}.",
+        # )
         results[combo] = eval_combo_fn(cache, combo)
     return results
 
@@ -1896,11 +1899,13 @@ def _evaluate_single_pivot(
     metadata_fields: list[str],
     existing_csv_keys: set[tuple[str, ...]],
     io_lock: threading.Lock,
+    worker_index: int | None = None,
 ) -> dict[str, MetricResult]:
     _log_comparison_progress(
         verbose,
         f"Pivot {pivot_index}: comparing {len(piv_df)} rows against the reference.",
         lock=io_lock,
+        worker=worker_index,
     )
     view_cache = shared_cache.for_pivot(piv_df)
     try:
@@ -1936,6 +1941,7 @@ def _evaluate_single_pivot(
                     verbose,
                     f"Pivot {pivot_index}: skipping {name}; results already exist.",
                     lock=io_lock,
+                    worker=worker_index,
                 )
                 piv_res[name] = {}
                 continue
@@ -1943,6 +1949,7 @@ def _evaluate_single_pivot(
                 verbose,
                 f"Pivot {pivot_index}: starting {name} for {len(target_combos)} combination(s).",
                 lock=io_lock,
+                worker=worker_index,
             )
             metric_results = runner(view_cache, target_combos, scaling_factor, verbose)
             piv_res[name] = metric_results
@@ -1970,18 +1977,21 @@ def _evaluate_single_pivot(
                     verbose,
                     f"Pivot {pivot_index}: wrote {len(rows)} {name} result(s) to CSV.",
                     lock=io_lock,
+                    worker=worker_index,
                 )
 
             _log_comparison_progress(
                 verbose,
                 f"Pivot {pivot_index}: finished {name}.",
                 lock=io_lock,
+                worker=worker_index,
             )
 
         _log_comparison_progress(
             verbose,
             f"Pivot {pivot_index}: all metrics complete.",
             lock=io_lock,
+            worker=worker_index,
         )
         return piv_res
     finally:
@@ -2174,10 +2184,41 @@ def evaluate_pivots_against_reference(
                     metadata_fields=metadata_fields,
                     existing_csv_keys=existing_csv_keys,
                     io_lock=io_lock,
+                    worker_index=1,
                 )
                 if csv_writer is None:
                     indexed_results[p_idx] = piv_res
         else:
+            worker_ids: Queue[int] = Queue()
+            for wid in range(1, workers + 1):
+                worker_ids.put(wid)
+
+            def _run_pivot_with_worker(
+                w_piv_idx: int,
+                w_piv_df: pd.DataFrame,
+                w_p_meta: dict[str, object],
+            ) -> dict[str, MetricResult]:
+                wid = worker_ids.get()
+                try:
+                    return _evaluate_single_pivot(
+                        pivot_index=w_piv_idx,
+                        piv_df=w_piv_df,
+                        pivot_metadata=w_p_meta,
+                        shared_cache=shared_cache,
+                        selected_names=selected_names,
+                        combos=combos,
+                        scaling_factor=scaling_factor,
+                        verbose=verbose,
+                        csv_writer=csv_writer,
+                        csv_file=csv_file,
+                        metadata_fields=metadata_fields,
+                        existing_csv_keys=existing_csv_keys,
+                        io_lock=io_lock,
+                        worker_index=wid,
+                    )
+                finally:
+                    worker_ids.put(wid)
+
             active: dict[Future[dict[str, MetricResult]], int] = {}
             pivot_enumerator = enumerate(pivot_iter, start=1)
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2188,22 +2229,7 @@ def evaluate_pivots_against_reference(
                         except StopIteration:
                             break
                         p_idx, p_df, p_meta = _next_pivot_task(pivot_index, piv_df)
-                        fut = pool.submit(
-                            _evaluate_single_pivot,
-                            pivot_index=p_idx,
-                            piv_df=p_df,
-                            pivot_metadata=p_meta,
-                            shared_cache=shared_cache,
-                            selected_names=selected_names,
-                            combos=combos,
-                            scaling_factor=scaling_factor,
-                            verbose=verbose,
-                            csv_writer=csv_writer,
-                            csv_file=csv_file,
-                            metadata_fields=metadata_fields,
-                            existing_csv_keys=existing_csv_keys,
-                            io_lock=io_lock,
-                        )
+                        fut = pool.submit(_run_pivot_with_worker, p_idx, p_df, p_meta)
                         active[fut] = p_idx
 
                     if not active:

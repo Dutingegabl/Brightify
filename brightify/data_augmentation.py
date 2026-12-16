@@ -31,6 +31,8 @@ from brightify.data_comparison import *
 from xml.etree.ElementTree import parse
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Union
+from contextlib import nullcontext, redirect_stdout
+import io
 
 # ----- CONSTANTS -----
 
@@ -92,7 +94,7 @@ _PARTICLE_CODES = {"n": 2112, "e": 11, "p": 2212}
 
 # ----- GENERAL -----
 
-def process_func(func, **kwargs):
+def process_func(func, *, mute: bool = False, **kwargs):
     """Run a callable in an isolated subprocess and return its result.
 
     Subprocess isolation protects the caller from native crashes and separates
@@ -103,6 +105,9 @@ def process_func(func, **kwargs):
     ----------
     func : callable
         Callable invoked in the child process with ``kwargs``.
+    mute : bool, default False
+        If True, discard child stdout/stderr (including C-level output) via
+        ``os.devnull`` instead of writing to the diagnostic log.
     **kwargs
         Keyword arguments passed to ``func``.
 
@@ -125,7 +130,7 @@ def process_func(func, **kwargs):
     queue = multiprocessing.Queue()
     process = multiprocessing.Process(
         target=_worker_func,
-        args=(queue, log_file_name, func),
+        args=(queue, log_file_name, func, mute),
         kwargs=kwargs,
     )
     try:
@@ -164,19 +169,17 @@ def process_func(func, **kwargs):
         except FileNotFoundError:
             pass
 
-def _worker_func(queue, log_file_name, func, **kwargs):
-    """Execute ``func`` in a child process and report the outcome over ``queue``.
 
-    Stdout and stderr are redirected to ``log_file_name`` at the file-descriptor
-    level so native libraries and Python both contribute to the diagnostic log.
-    """
-    with open(log_file_name, "w", encoding="utf-8") as log_file:
+def _worker_func(queue, log_file_name, func, mute=False, **kwargs):
+    """Execute ``func`` in a child process and report the outcome over ``queue``."""
+    target_path = os.devnull if mute else log_file_name
+    with open(target_path, "w", encoding="utf-8") as sink_file:
         sys.stderr.flush()
         sys.stdout.flush()
         orig_stderr = os.dup(2)
         orig_stdout = os.dup(1)
-        os.dup2(log_file.fileno(), 2)
-        os.dup2(log_file.fileno(), 1)
+        os.dup2(sink_file.fileno(), 2)
+        os.dup2(sink_file.fileno(), 1)
         try:
             result = func(**kwargs)
             queue.put(("SUCCESS", result))
@@ -592,6 +595,7 @@ def write_df_to_mcpl(
     mcpl_file_path,
     double_prec: bool = False,
     force: bool = False,
+    verbose = True,
 ) -> None:
     """Write a DataFrame to an MCPL file using KDSource.
 
@@ -629,7 +633,7 @@ def write_df_to_mcpl(
         else:
             write_data[col] = None
     # call the write_mcpl method using the process_func wrapper to avoid kernel crash and see reasons for failure (e.g. bad columns, negative energy etc.)
-    process_func(kds.write_mcpl, filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
+    process_func(kds.write_mcpl, mute=(not verbose), filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
 
 
 # ----- 3. -----
@@ -832,7 +836,7 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
 
 # ----- 4. -----
 
-def load_source(xml_file_path):
+def load_source(xml_file_path, verbose=True):
     """Load the fitted KDSource model fields from an XML file.
 
     Parameters
@@ -883,7 +887,8 @@ def load_source(xml_file_path):
         kernel = "epa"
     elif kernel == "b":
         kernel = "box"
-    plist = kds.PList.load(plist_element)
+    with (nullcontext() if verbose else redirect_stdout(io.StringIO())):
+        plist = kds.PList.load(plist_element)
     geom = kds.Geometry.load(geom_element)
     scaling = np.asarray(scaling_element.text.split(), dtype=np.float64)
     variable_attribute = bw_element.attrib.get("variable")
@@ -921,7 +926,8 @@ def fit(mcpl_file_path, xml_file_path,
         scaling = None,
         importance = None,
         bw_kwargs = None,
-        adjust_N = True):
+        adjust_N = True,
+        verbose=True):
     """Create, fit, and save a KDSource KDE model.
 
     Parameters
@@ -968,7 +974,8 @@ def fit(mcpl_file_path, xml_file_path,
         discarded; absent ``grid`` values trigger several fitting attempts.
     adjust_N : bool, default True
         Adjust the saved source intensity for the fitted particle count.
-
+    verbose : verbosity (True or False). False tries to mute the kdsource calls too using stdout redirect.
+        
     Returns
     -------
     tuple[str, str | None]
@@ -1032,9 +1039,9 @@ def fit(mcpl_file_path, xml_file_path,
             unknown_copy_fields = copy_fields.difference(allowed_copy_fields)
             if unknown_copy_fields:
                 raise ValueError(f"Unknown copy_fields: {sorted(unknown_copy_fields)!r}")
-        copy_dict = load_source(copy_from_xml_path)
+        copy_dict = load_source(copy_from_xml_path, verbose=verbose)
         copy_dict = {k: v for k, v in copy_dict.items() if copy_fields is None or k in copy_fields}
-        print("Re-using values for fields "+str(list(copy_dict.keys()))+" from "+str(copy_from_xml_path))
+        if verbose: print("Re-using values for fields "+str(list(copy_dict.keys()))+" from "+str(copy_from_xml_path))
 
     # --- make plist, geometry, source and then fit and save model xml ---
     # --------------------------------------------------------------------
@@ -1042,10 +1049,11 @@ def fit(mcpl_file_path, xml_file_path,
     if "PList" in copy_dict:
         plist = copy_dict["PList"]
     else:
-        plist = kds.PList(str(Path(mcpl_file_path).absolute()),
-        pt=pt,
-        trasl=trasl, rot=rot, # Note here we enter trasl and rot.
-        switch_x2z=switch_x2z)
+        with (nullcontext() if verbose else redirect_stdout(io.StringIO())):
+            plist = kds.PList(str(Path(mcpl_file_path).absolute()),
+                              pt=pt,
+                              trasl=trasl, rot=rot, # Note here we enter trasl and rot.
+                              switch_x2z=switch_x2z)
     # Update trasl and rot.
     trasl = plist.trasl
     rot = plist.rot
@@ -1057,13 +1065,14 @@ def fit(mcpl_file_path, xml_file_path,
         test_df = pd.DataFrame(parts, columns = standard_variable_names) # this still has trasl and rot applied.
         test_df["weight"] = ws
         auto_metrics = automatic_metrics(df=test_df, trasl=None, rot=None) # trasl and rot are already applied to test_df, so we don't need to apply them again here.
-        print("automatically found metrics:", str(auto_metrics))
+        if verbose: print("automatically found metrics:", str(auto_metrics))
         geometry = kds.Geometry(metrics=auto_metrics, trasl=trasl, rot=rot) # here, enter trasl and rot into the geometry.
-        print("automatically generated geometry's properties:")
-        print("varnames:", geometry.varnames)
-        print("units:", geometry.units)
-        print("volunits:", geometry.volunits)
-        print("dim:", geometry.dim)
+        if verbose:
+            print("automatically generated geometry's properties:")
+            print("varnames:", geometry.varnames)
+            print("units:", geometry.units)
+            print("volunits:", geometry.volunits)
+            print("dim:", geometry.dim)
     else:
         # User provided geometry
         pass
@@ -1106,7 +1115,7 @@ def fit(mcpl_file_path, xml_file_path,
                     or (bw_method_name == "silv" and k in allowed_bw_kwargs_silv)
                     or (bw_method_name == "knn" and k in allowed_bw_kwargs_knn)
                     or (bw_method_name == "mlcv" and k in allowed_bw_kwargs_mlcv)}
-        print("bw_kwargs that were accepted are:", str(bw_kwargs))
+        if verbose: print("bw_kwargs that were accepted are:", str(bw_kwargs))
 
     no_grid = object()
     grids = [no_grid]
@@ -1122,24 +1131,26 @@ def fit(mcpl_file_path, xml_file_path,
         if fit_succeeded: break
         if g is not no_grid:
             bw_kwargs["grid"] = g
-            print("Using grid "+"str(g)")
+            if verbose: print("Using grid "+"str(g)")
         else:
-            print("Using no grid")
+            if verbose: print("Using no grid")
         try:
             # the fit call below sets the source.scaling variable (which the constructor doesnt do)
-            source.fit(**fitting_parameters, **bw_kwargs) # does not require kernel
+            with (nullcontext() if verbose else redirect_stdout(io.StringIO())):
+                source.fit(**fitting_parameters, **bw_kwargs) # does not require kernel
         except Exception as exc:
             fit_errors.append(f"attempt {i_attempt}: {exc}")
-            print("FAIL attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs), "error:", str(exc))
+            if verbose: print("FAIL attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs), "error:", str(exc))
         else:
             fit_succeeded = True
-            print("SUCCESS attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs))
+            if verbose: print("SUCCESS attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs))
 
     if not fit_succeeded:
         message = "All fit attempts failed: " + "; ".join(fit_errors)
         raise RuntimeError(message)
 
-    source.save(xmlfilename=xml_file_path, bwfile=bw_file_path, adjust_N=adjust_N)
+    with (nullcontext() if verbose else redirect_stdout(io.StringIO())):
+        source.save(xmlfilename=xml_file_path, bwfile=bw_file_path, adjust_N=adjust_N)
 
     if Path(bw_file_path).exists():
         return xml_file_path, bw_file_path
@@ -1150,7 +1161,8 @@ def fit(mcpl_file_path, xml_file_path,
 # ----- 5. -----
 def resample(xml_file_path, mcpl_file_path, amount,
              rng=None,
-             overwrite_if_exists=False):
+             overwrite_if_exists=False,
+             verbose=True):
     """Generate particles from a fitted KDSource model.
 
     Parameters
@@ -1180,8 +1192,8 @@ def resample(xml_file_path, mcpl_file_path, amount,
               "nout": amount,
               "rng": rng,
               "force": overwrite_if_exists}
-    print("Resampling with parameters "+str(params))
-    return process_func(kds.resample_to_mcpl, **params)
+    if verbose: print("Resampling with parameters "+str(params))
+    return process_func(kds.resample_to_mcpl, mute=(not verbose), **params)
 
 
 # ----- 6. -----

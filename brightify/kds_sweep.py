@@ -15,11 +15,13 @@ import resource
 import sys
 import threading
 import time
-
+from queue import Queue
 import pandas as pd
 
 from brightify import data_augmentation
 from brightify import data_comparison
+
+
 
 _WEIGHT_COL = "weight"
 
@@ -39,7 +41,7 @@ class SweepConfig:
     input_chunk_size: int = 100_000
     # "n", "e" or "p". Filters mixed-particle input before applying the cap.
     input_particle_type: str = "n"
-    input_j: int = 1
+    input_j: float = 1.0
 
     # Optional inclusive (minimum, maximum) filters; use None for an unbounded end.
     input_filter_ekin: tuple[float | None, float | None] | None = None
@@ -72,6 +74,9 @@ class SweepConfig:
 
     # Optional per-(subsample size, bandwidth method, kernel) fit settings.
     fit_overrides: dict[tuple[int, str, str], dict[str, object]] = field(default_factory=dict)
+    fit_verbose: bool = True
+
+    resample_verbose: bool = True
 
     # Comparison parameters forwarded to data_comparison.evaluate_pivots_against_reference
     comparison_columns: list[str] = field(
@@ -108,9 +113,10 @@ _METRICS_LOCK = threading.RLock()
 _TELEMETRY_FILE_LOCK = threading.Lock()
 
 
-def _log(stage: str, message: str) -> None:
+def _log(stage: str, message: str, worker: int | None = None) -> None:
+    worker_prefix = f"[w{worker}]" if worker is not None else ""
     with _LOG_LOCK:
-        print(f"[{stage}] {message}", flush=True)
+        print(f"[{stage}]{worker_prefix} {message}", flush=True)
 
 
 def _format_bytes(num_bytes: int | None) -> str:
@@ -184,6 +190,7 @@ class SweepReport:
     results_path: Path
     timings_seconds: dict[str, float] = field(default_factory=dict)
     task_timings_seconds: dict[str, float] = field(default_factory=dict)
+    step_telemetry: list[dict[str, object]] = field(default_factory=list)
     peak_memory_bytes: int | None = None
     peak_memory_by_stage_bytes: dict[str, int | None] = field(default_factory=dict)
 
@@ -232,6 +239,8 @@ class SweepReport:
             )
         return pd.DataFrame(rows)
 
+    def steps_df(self) -> pd.DataFrame:
+        return pd.DataFrame(self.step_telemetry)
 
 def _append_telemetry_record(telemetry_path: Path | None, record: dict[str, object]) -> None:
     if telemetry_path is None:
@@ -256,7 +265,44 @@ class _TelemetryTracker:
         self.task_timings_seconds: dict[str, float] = {}
         self.peak_memory_by_stage_bytes: dict[str, int | None] = {}
         self._overall_peak_bytes: int | None = _os_peak_rss_bytes() or _current_rss_bytes()
+        self.step_telemetry: list[dict[str, object]] = []
 
+    def record_step(
+        self,
+        stage: str,
+        step: str,
+        elapsed_seconds: float,
+        worker: int | None = None,
+        status: str = "ok",
+    ) -> dict[str, object]:
+        curr_rss = _current_rss_bytes()
+        with _METRICS_LOCK:
+            self.task_timings_seconds[step] = elapsed_seconds
+            self._record_peak(stage, curr_rss)
+            overall_peak = self._overall_peak_bytes
+            record: dict[str, object] = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "stage": stage,
+                "step": step,
+                "status": status,
+                "worker": worker,
+                "duration_seconds": elapsed_seconds,
+                "memory_bytes": curr_rss,
+                "memory_human": _format_bytes(curr_rss),
+                "overall_peak_memory_bytes": overall_peak,
+                "overall_peak_memory_human": _format_bytes(overall_peak),
+            }
+            self.step_telemetry.append(record)
+
+        _append_telemetry_record(self.telemetry_path, record)
+        _log(
+            "telemetry",
+            f"Step {step} ({status}) in {elapsed_seconds:.3f}s; RSS={_format_bytes(curr_rss)}.",
+            worker=worker,
+        )
+        return record
+
+    
     def write_summary_line(
         self,
         stage: str,
@@ -412,12 +458,17 @@ def _load_filtered_input_df(
     input_path: Path,
     cfg: SweepConfig,
     comparison_combinations: list[tuple[str, ...]],
+    telemetry: _TelemetryTracker | None = None,
 ) -> pd.DataFrame:
+    # Validate and compute projected columns upfront so empty filter results still validate formulas.
+    target_cols = _required_comparison_columns(
+        comparison_combinations, set(data_augmentation.ALL_MCPL_COLS_ORDERED)
+    )
     filtered_chunks: list[pd.DataFrame] = []
     retained_count = 0
-    target_cols: list[str] | None = None
     range_filters = _input_filters(cfg)
 
+    read_start = time.perf_counter()
     for chunk in data_augmentation.iter_df_chunks_from_mcpl(
         input_path,
         n=-1,
@@ -426,10 +477,6 @@ def _load_filtered_input_df(
         particle_type=cfg.input_particle_type,
         range_filters=range_filters,
     ):
-        if target_cols is None:
-            target_cols = _required_comparison_columns(
-                comparison_combinations, set(chunk.columns)
-            )
         if chunk.empty:
             continue
         projected = chunk[target_cols]
@@ -448,16 +495,26 @@ def _load_filtered_input_df(
         if cfg.input_particle_cap is not None and retained_count >= cfg.input_particle_cap:
             break
 
-    if not filtered_chunks:
-        # Validate combinations even when zero chunks match filters.
-        _validate_comparison_combinations(
-            comparison_combinations,
-            set(data_augmentation._normalize_columns(None)),
+    if telemetry is not None:
+        telemetry.record_step(
+            "input",
+            "read_and_filter_chunks",
+            time.perf_counter() - read_start,
         )
-        return pd.DataFrame(columns=[_WEIGHT_COL])
 
+    if not filtered_chunks:
+        return pd.DataFrame(columns=target_cols)
+
+    concat_start = time.perf_counter()
     input_df = pd.concat(filtered_chunks, ignore_index=True)
     filtered_chunks.clear()
+    if telemetry is not None:
+        telemetry.record_step(
+            "input",
+            "concat_reference_df",
+            time.perf_counter() - concat_start,
+        )
+
     _log(
         "input",
         f"Selected {len(input_df)} particles "
@@ -465,7 +522,6 @@ def _load_filtered_input_df(
         f"cols={target_cols}).",
     )
     return input_df
-
 
 def _normalize_override_key(key: object) -> tuple[int, str, str]:
     if not isinstance(key, (tuple, list)) or len(key) != 3:
@@ -506,6 +562,7 @@ def _atomic_resample_mcpl(
     target_path: Path,
     amount: int,
     output_directory: Path,
+    verbose: bool,
 ) -> None:
     tmp_path = _staging_mcpl_path(output_directory, target_path)
     if tmp_path.exists():
@@ -516,6 +573,7 @@ def _atomic_resample_mcpl(
             mcpl_file_path=tmp_path,
             amount=amount,
             overwrite_if_exists=True,
+            verbose=verbose,
         )
         tmp_path.replace(target_path)
     except Exception:
@@ -606,6 +664,7 @@ def _fit_chain_for_size_and_method(
     size: int,
     method: str,
     telemetry: _TelemetryTracker | None = None,
+    worker_index: int | None = None,
 ) -> tuple[int, int, int]:
     sample_path = output_directory / f"subsample_n{size}.mcpl.gz"
     created = 0
@@ -643,6 +702,7 @@ def _fit_chain_for_size_and_method(
         if bw_kwargs:
             fit_options["bw_kwargs"] = bw_kwargs
 
+        step_start = time.perf_counter()
         if model_path.is_file():
             skipped += 1
             _log(
@@ -651,14 +711,22 @@ def _fit_chain_for_size_and_method(
                 f"kernel={kernel}, model={model_path}.",
             )
             previous_successful_fit = model_path
+            if telemetry is not None:
+                telemetry.record_step(
+                    "fits",
+                    f"fit:{stem}",
+                    time.perf_counter() - step_start,
+                    worker=worker_index,
+                    status="skipped",
+                )
             continue
 
         _log(
             "fits",
             f"Fitting size={size}, method={method}, kernel={kernel}; "
             f"input={sample_path}, model={model_path}, bw_file={bw_path}.",
+            worker=worker_index,
         )
-        fit_start = time.perf_counter()
         try:
             model_xml_path, _ = data_augmentation.fit(
                 mcpl_file_path=sample_path,
@@ -673,12 +741,20 @@ def _fit_chain_for_size_and_method(
                 bw=method,
                 J=cfg.input_j,
                 kernel=kernel,
+                verbose=cfg.fit_verbose,
                 **fit_options,
             )
         except Exception as exc:
             failed += 1
+            fit_elapsed = time.perf_counter() - step_start
             if telemetry is not None:
-                telemetry.record_task(f"fit:{stem}", time.perf_counter() - fit_start)
+                telemetry.record_step(
+                    "fits",
+                    f"fit:{stem}",
+                    fit_elapsed,
+                    worker=worker_index,
+                    status="failed",
+                )
             _log(
                 "fits",
                 f"WARNING: Fit failed for size={size}, method={method}, "
@@ -686,9 +762,15 @@ def _fit_chain_for_size_and_method(
             )
             continue
 
-        fit_elapsed = time.perf_counter() - fit_start
+        fit_elapsed = time.perf_counter() - step_start
         if telemetry is not None:
-            telemetry.record_task(f"fit:{stem}", fit_elapsed)
+            telemetry.record_step(
+                "fits",
+                f"fit:{stem}",
+                fit_elapsed,
+                worker=worker_index,
+                status="created",
+            )
         created += 1
         _log("fits", f"Finished model: {model_xml_path} ({fit_elapsed:.3f}s)")
         previous_successful_fit = Path(model_xml_path)
@@ -730,10 +812,17 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
         subsamples_created = 0
         subsamples_skipped = 0
         for size_index, size in enumerate(cfg.subsample_sizes):
+            step_start = time.perf_counter()
             sample_path = output_directory / f"subsample_n{size}.mcpl.gz"
             if sample_path.is_file():
                 subsamples_skipped += 1
                 _log("subsamples", f"Skipping existing subsample: {sample_path}")
+                telemetry.record_step(
+                    "subsamples",
+                    f"subsample_n{size}",
+                    time.perf_counter() - step_start,
+                    status="skipped",
+                )
                 continue
             sample_seed = cfg.random_seed + size_index
             sample_df = input_df.sample(
@@ -745,6 +834,12 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
             del sample_df
             subsamples_created += 1
             _log("subsamples", f"Finished: {sample_path}")
+            telemetry.record_step(
+                "subsamples",
+                f"subsample_n{size}",
+                time.perf_counter() - step_start,
+                status="created",
+            )
         _log(
             "subsamples",
             f"Done: {subsamples_created} created, {subsamples_skipped} already present.",
@@ -764,18 +859,34 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
         if cfg.max_workers == 1:
             for size, method in fit_chains:
                 c, s, f = _fit_chain_for_size_and_method(
-                    cfg, output_directory, size, method, telemetry=telemetry
+                    cfg, output_directory, size, method, telemetry=telemetry, worker_index=None
                 )
                 fits_created += c
                 fits_skipped += s
                 fits_failed += f
         else:
+            worker_pool = len(fit_chains) if cfg.max_workers is None else min(cfg.max_workers, len(fit_chains))
+            worker_ids: Queue[int] = Queue()
+            for wid in range(1, max(1, worker_pool) + 1):
+                worker_ids.put(wid)
+
+            def _submit_chain(size: int, method: str):
+                wid = worker_ids.get()
+                try:
+                    return _fit_chain_for_size_and_method(
+                        cfg,
+                        output_directory,
+                        size,
+                        method,
+                        telemetry=telemetry,
+                        worker_index=wid,
+                    )
+                finally:
+                    worker_ids.put(wid)
+
             with ThreadPoolExecutor(max_workers=cfg.max_workers) as executor:
                 futures = [
-                    executor.submit(
-                        _fit_chain_for_size_and_method,
-                        cfg, output_directory, size, method, telemetry,
-                    )
+                    executor.submit(_submit_chain, size, method)
                     for size, method in fit_chains
                 ]
                 for future in as_completed(futures):
@@ -801,28 +912,51 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                     stem = _model_name(size, method, kernel)
                     model_path = output_directory / f"{stem}.xml"
                     resample_path = output_directory / f"{stem}_resampled.mcpl.gz"
+                    resample_start = time.perf_counter()
                     if resample_path.is_file():
                         resamples_skipped += 1
+                        telemetry.record_step(
+                            "resampling",
+                            f"resample:{stem}",
+                            time.perf_counter() - resample_start,
+                            status="skipped",
+                        )
                         continue
                     if not model_path.is_file():
                         resamples_failed += 1
                         _log("resampling", f"WARNING: Model file missing: {model_path}")
+                        telemetry.record_step(
+                            "resampling",
+                            f"resample:{stem}",
+                            time.perf_counter() - resample_start,
+                            status="missing_model",
+                        )
                         continue
-                    resample_start = time.perf_counter()
                     try:
                         _atomic_resample_mcpl(
                             model_path=model_path,
                             target_path=resample_path,
                             amount=resample_size,
                             output_directory=output_directory,
+                            verbose=cfg.resample_verbose,
                         )
                     except Exception as exc:
                         resamples_failed += 1
-                        telemetry.record_task(f"resample:{stem}", time.perf_counter() - resample_start)
+                        telemetry.record_step(
+                            "resampling",
+                            f"resample:{stem}",
+                            time.perf_counter() - resample_start,
+                            status="failed",
+                        )
                         _log("resampling", f"WARNING: Resample failed for {stem}: {exc}")
                         continue
                     resample_elapsed = time.perf_counter() - resample_start
-                    telemetry.record_task(f"resample:{stem}", resample_elapsed)
+                    telemetry.record_step(
+                        "resampling",
+                        f"resample:{stem}",
+                        resample_elapsed,
+                        status="created",
+                    )
                     resamples_created += 1
 
     with telemetry.stage("comparison"):
@@ -887,6 +1021,7 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
         results_path,
         timings_seconds=telemetry.timings_seconds,
         task_timings_seconds=telemetry.task_timings_seconds,
+        step_telemetry=telemetry.step_telemetry,
         peak_memory_bytes=peak_bytes,
         peak_memory_by_stage_bytes=telemetry.peak_memory_by_stage_bytes,
     )
