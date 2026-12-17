@@ -16,11 +16,7 @@
 # ----- IMPORTS -----
 import sys
 import os
-import multiprocessing
 from pathlib import Path
-import tempfile
-import traceback
-from queue import Empty
 from numbers import Integral
 import mcpl
 import pandas as pd
@@ -31,8 +27,12 @@ from brightify.data_comparison import *
 from xml.etree.ElementTree import parse
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Union
-from contextlib import nullcontext, redirect_stdout
-import io
+from multiprocessing import get_context
+import os
+import sys
+import tempfile
+import traceback
+import time
 
 # ----- CONSTANTS -----
 
@@ -94,104 +94,224 @@ _PARTICLE_CODES = {"n": 2112, "e": 11, "p": 2212}
 
 # ----- GENERAL -----
 
-def process_func(func, *, mute: bool = False, **kwargs):
-    """Run a callable in an isolated subprocess and return its result.
+import io
+import multiprocessing as mp
+import os
+import sys
+import tempfile
+import traceback
+from typing import Any, Callable
 
-    Subprocess isolation protects the caller from native crashes and separates
-    the callable's stdout/stderr. The result is valid only for
-    multiprocessing-serializable Python objects.
 
-    Parameters
-    ----------
-    func : callable
-        Callable invoked in the child process with ``kwargs``.
-    mute : bool, default False
-        If True, discard child stdout/stderr (including C-level output) via
-        ``os.devnull`` instead of writing to the diagnostic log.
-    **kwargs
-        Keyword arguments passed to ``func``.
+def _child_runner(
+    func: Callable[..., Any],
+    kwargs_for_func: dict[str, Any],
+    mute: bool,
+    result_conn: Any,
+    stderr_path: str,
+) -> None:
+    """Execute `func` in the child process while capturing stdout and stderr."""
+    stdout_read_fd: int | None = None
+    saved_stdout_fd: int | None = None
+    saved_stderr_fd: int | None = None
 
-    Returns
-    -------
-    object
-        Value returned by ``func``.
-
-    Raises
-    ------
-    RuntimeError
-        If the child exits abnormally or ``func`` raises an exception.
-    """
-    if not callable(func):
-        raise TypeError("func must be callable.")
-
-    log_file = tempfile.NamedTemporaryFile(mode="w+", suffix=".log", delete=False)
-    log_file_name = log_file.name
-    log_file.close()
-    queue = multiprocessing.Queue()
-    process = multiprocessing.Process(
-        target=_worker_func,
-        args=(queue, log_file_name, func, mute),
-        kwargs=kwargs,
-    )
     try:
-        process.start()
-        process.join()
-        with open(log_file_name, "r", encoding="utf-8") as log_stream:
-            log = log_stream.read().strip()
+        # Flush any buffered Python streams before redirecting file descriptors.
+        sys.stdout.flush()
+        sys.stderr.flush()
 
-        if process.exitcode != 0:
-            message = (
-                f"Processing of {getattr(func, '__name__', type(func).__name__)!r} "
-                f"crashed fatally (exit code {process.exitcode})."
+        # Redirect OS-level stderr (fd 2) to a file so C library crashes/messages
+        # are preserved even if the process aborts or segfaults.
+        saved_stderr_fd = os.dup(2)
+        stderr_file = open(stderr_path, "wb")
+        os.dup2(stderr_file.fileno(), 2)
+        stderr_file.close()
+
+        # Redirect OS-level stdout (fd 1) into a pipe so both Python print()
+        # and C printf()/fd-1 writes can be streamed back to the parent.
+        saved_stdout_fd = os.dup(1)
+        stdout_read_fd, stdout_write_fd = os.pipe()
+        os.dup2(stdout_write_fd, 1)
+        os.close(stdout_write_fd)
+
+        # Rebind sys.stdout / sys.stderr to line-buffered wrappers over fd 1 / fd 2.
+        sys.stdout = io.TextIOWrapper(
+            os.fdopen(1, "wb", closefd=False),
+            line_buffering=True,
+            write_through=True,
+        )
+        sys.stderr = io.TextIOWrapper(
+            os.fdopen(2, "wb", closefd=False),
+            line_buffering=True,
+            write_through=True,
+        )
+
+        # Run the target function and stream captured stdout chunks to parent.
+        # Note: For very large stdout volumes, consider streaming chunks over a
+        # second pipe or file instead of buffering in memory.
+        captured_chunks: list[bytes] = []
+        try:
+            return_value = func(**kwargs_for_func)
+            payload: tuple[str, Any] = ("ok", return_value)
+        except BaseException as exc:
+            tb_text = traceback.format_exc()
+            payload = ("exc", (exc, tb_text))
+
+        sys.stdout.flush()
+        sys.stderr.flush()
+
+        # Restore original fd 1 before reading the pipe to EOF.
+        os.dup2(saved_stdout_fd, 1)
+        os.close(saved_stdout_fd)
+        saved_stdout_fd = None
+
+        while True:
+            chunk = os.read(stdout_read_fd, 65536)
+            if not chunk:
+                break
+            if not mute:
+                captured_chunks.append(chunk)
+
+        os.close(stdout_read_fd)
+        stdout_read_fd = None
+
+        result_conn.send(
+            {
+                "status": payload[0],
+                "data": payload[1],
+                "stdout": b"".join(captured_chunks) if not mute else b"",
+            }
+        )
+    except BaseException as runner_exc:
+        try:
+            result_conn.send(
+                {
+                    "status": "runner_error",
+                    "data": (runner_exc, traceback.format_exc()),
+                    "stdout": b"",
+                }
             )
-            if log:
-                message += f"\nChild process log:\n{log}"
-            raise RuntimeError(message)
-
-        try:
-            status, result = queue.get(timeout=30)
-        except Empty as exc:
-            raise RuntimeError(
-                "Worker exited without returning a result."
-            ) from exc
-        if status == "SUCCESS":
-            return result
-
-        message = f"Error: {result}"
-        if log:
-            message += f"\nChild process log:\n{log}"
-        raise RuntimeError(message)
+        except Exception:
+            pass
     finally:
-        queue.close()
-        queue.join_thread()
+        if stdout_read_fd is not None:
+            try:
+                os.close(stdout_read_fd)
+            except OSError:
+                pass
+        if saved_stdout_fd is not None:
+            try:
+                os.dup2(saved_stdout_fd, 1)
+                os.close(saved_stdout_fd)
+            except OSError:
+                pass
+        if saved_stderr_fd is not None:
+            try:
+                os.dup2(saved_stderr_fd, 2)
+                os.close(saved_stderr_fd)
+            except OSError:
+                pass
         try:
-            os.unlink(log_file_name)
-        except FileNotFoundError:
+            result_conn.close()
+        except Exception:
             pass
 
 
-def _worker_func(queue, log_file_name, func, mute=False, **kwargs):
-    """Execute ``func`` in a child process and report the outcome over ``queue``."""
-    target_path = os.devnull if mute else log_file_name
-    with open(target_path, "w", encoding="utf-8") as sink_file:
-        sys.stderr.flush()
-        sys.stdout.flush()
-        orig_stderr = os.dup(2)
-        orig_stdout = os.dup(1)
-        os.dup2(sink_file.fileno(), 2)
-        os.dup2(sink_file.fileno(), 1)
+def run_isolated(
+    func: Callable[..., Any],
+    mute: bool = False,
+    **kwargs_for_func: Any,
+) -> Any:
+    """
+    Run `func(**kwargs_for_func)` in a new process.
+
+    - Passes `func`'s return value back to the caller.
+    - Forwards `func`'s stdout (including C-level stdout) to caller's stdout
+      unless `mute=True`.
+    - Raises a Python exception if `func` raises one or crashes the process.
+    """
+    ctx = mp.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+
+    with tempfile.NamedTemporaryFile(delete=False) as tmp_stderr:
+        stderr_path = tmp_stderr.name
+
+    try:
+        proc = ctx.Process(
+            target=_child_runner,
+            args=(func, kwargs_for_func, mute, child_conn, stderr_path),
+        )
+        proc.start()
+        child_conn.close()
+
+        message: dict[str, Any] | None = None
         try:
-            result = func(**kwargs)
-            queue.put(("SUCCESS", result))
-        except BaseException:
-            queue.put(("ERROR", traceback.format_exc()))
+            if parent_conn.poll(timeout=None):
+                message = parent_conn.recv()
+        except EOFError:
+            message = None
         finally:
-            sys.stderr.flush()
-            sys.stdout.flush()
-            os.dup2(orig_stderr, 2)
-            os.dup2(orig_stdout, 1)
-            os.close(orig_stderr)
-            os.close(orig_stdout)
+            parent_conn.close()
+            proc.join()
+
+        with open(stderr_path, "rb") as f:
+            stderr_bytes = f.read()
+
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+
+        if message is not None and not mute and message.get("stdout"):
+            sys.stdout.buffer.write(message["stdout"])
+            sys.stdout.buffer.flush()
+
+        # If the child crashed (e.g., segfault, abort, or non-zero exit without
+        # sending a normal completion message), raise a clear Python error.
+        if proc.exitcode is not None and proc.exitcode != 0:
+            if proc.exitcode < 0:
+                crash_desc = f"terminated by signal {-proc.exitcode}"
+            else:
+                crash_desc = f"exited with status {proc.exitcode}"
+
+            details = f"Process {crash_desc} while running {func.__qualname__}."
+            if stderr_text:
+                details += f"\nCaptured stderr:\n{stderr_text}"
+            raise RuntimeError(details)
+
+        if message is None:
+            details = f"Child process ended unexpectedly while running {func.__qualname__}."
+            if stderr_text:
+                details += f"\nCaptured stderr:\n{stderr_text}"
+            raise RuntimeError(details)
+
+        status = message["status"]
+        if status == "ok":
+            return message["data"]
+
+        if status == "exc":
+            exc, tb_text = message["data"]
+            if stderr_text:
+                raise RuntimeError(
+                    f"{type(exc).__name__}: {exc}\n"
+                    f"Captured stderr:\n{stderr_text}\n"
+                    f"Child traceback:\n{tb_text}"
+                ) from exc
+            raise exc
+
+        if status == "runner_error":
+            runner_exc, tb_text = message["data"]
+            raise RuntimeError(
+                f"Wrapper runner error in {func.__qualname__}: {runner_exc}\n"
+                f"Captured stderr:\n{stderr_text}\n"
+                f"Traceback:\n{tb_text}"
+            ) from runner_exc
+
+        raise RuntimeError(f"Unknown child status {status!r} from {func.__qualname__}.")
+    finally:
+        try:
+            os.remove(stderr_path)
+        except OSError:
+            pass
+
+
 
 def remove_nans_of_df(
     data: pd.DataFrame, 
@@ -632,8 +752,8 @@ def write_df_to_mcpl(
             write_data[col] = np.full(N, default)
         else:
             write_data[col] = None
-    # call the write_mcpl method using the process_func wrapper to avoid kernel crash and see reasons for failure (e.g. bad columns, negative energy etc.)
-    process_func(kds.write_mcpl, mute=(not verbose), filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
+    # call the write_mcpl method using the run_isolated wrapper to avoid kernel crash and see reasons for failure (e.g. bad columns, negative energy etc.)
+    run_isolated(kds.write_mcpl, mute=(not verbose), filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
 
 
 # ----- 3. -----
@@ -887,8 +1007,8 @@ def load_source(xml_file_path, verbose=True):
         kernel = "epa"
     elif kernel == "b":
         kernel = "box"
-    with (nullcontext() if verbose else redirect_stdout(io.StringIO())):
-        plist = kds.PList.load(plist_element)
+    
+    plist = kds.PList.load(plist_element)   
     geom = kds.Geometry.load(geom_element)
     scaling = np.asarray(scaling_element.text.split(), dtype=np.float64)
     variable_attribute = bw_element.attrib.get("variable")
@@ -1049,11 +1169,10 @@ def fit(mcpl_file_path, xml_file_path,
     if "PList" in copy_dict:
         plist = copy_dict["PList"]
     else:
-        with (nullcontext() if verbose else redirect_stdout(io.StringIO())):
-            plist = kds.PList(str(Path(mcpl_file_path).absolute()),
-                              pt=pt,
-                              trasl=trasl, rot=rot, # Note here we enter trasl and rot.
-                              switch_x2z=switch_x2z)
+        plist = kds.PList(filename=str(Path(mcpl_file_path).absolute()),
+                             pt=pt,
+                             trasl=trasl, rot=rot, # Note here we enter trasl and rot.
+                             switch_x2z=switch_x2z)
     # Update trasl and rot.
     trasl = plist.trasl
     rot = plist.rot
@@ -1136,8 +1255,7 @@ def fit(mcpl_file_path, xml_file_path,
             if verbose: print("Using no grid")
         try:
             # the fit call below sets the source.scaling variable (which the constructor doesnt do)
-            with (nullcontext() if verbose else redirect_stdout(io.StringIO())):
-                source.fit(**fitting_parameters, **bw_kwargs) # does not require kernel
+            source.fit(**fitting_parameters, **bw_kwargs) # does not require kernel
         except Exception as exc:
             fit_errors.append(f"attempt {i_attempt}: {exc}")
             if verbose: print("FAIL attempt index", str(i_attempt), "with parameters", str(fitting_parameters), "and", str(bw_kwargs), "error:", str(exc))
@@ -1149,8 +1267,7 @@ def fit(mcpl_file_path, xml_file_path,
         message = "All fit attempts failed: " + "; ".join(fit_errors)
         raise RuntimeError(message)
 
-    with (nullcontext() if verbose else redirect_stdout(io.StringIO())):
-        source.save(xmlfilename=xml_file_path, bwfile=bw_file_path, adjust_N=adjust_N)
+    source.save(xmlfilename=xml_file_path, bwfile=bw_file_path, adjust_N=adjust_N)
 
     if Path(bw_file_path).exists():
         return xml_file_path, bw_file_path
@@ -1193,7 +1310,7 @@ def resample(xml_file_path, mcpl_file_path, amount,
               "rng": rng,
               "force": overwrite_if_exists}
     if verbose: print("Resampling with parameters "+str(params))
-    return process_func(kds.resample_to_mcpl, mute=(not verbose), **params)
+    return run_isolated(kds.resample_to_mcpl, mute=(not verbose), **params)
 
 
 # ----- 6. -----

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import combinations
+import io
 import json
 from numbers import Integral
 import os
@@ -31,14 +32,8 @@ _WEIGHT_COL = "weight"
 class SweepConfig:
     """Configuration for MCPL subsampling, KDSource fitting, resampling, and comparison."""
 
-    # I/O configuration
-    output_directory: Path | None = None
-    results_filename: str = "comparisons.csv"
-
     # Input file & particle selection
     input_mcpl_path: Path | None = None
-    # Chunk size used when streaming input MCPL before filtering/concatenating.
-    input_chunk_size: int = 100_000
     # "n", "e" or "p". Filters mixed-particle input before applying the cap.
     input_particle_type: str = "n"
     input_j: float = 1.0
@@ -74,9 +69,6 @@ class SweepConfig:
 
     # Optional per-(subsample size, bandwidth method, kernel) fit settings.
     fit_overrides: dict[tuple[int, str, str], dict[str, object]] = field(default_factory=dict)
-    fit_verbose: bool = True
-
-    resample_verbose: bool = True
 
     # Comparison parameters forwarded to data_comparison.evaluate_pivots_against_reference
     comparison_columns: list[str] = field(
@@ -97,13 +89,6 @@ class SweepConfig:
         ]
     )
     comparison_scaling_factor: float = 1.0
-    comparison_verbose: bool = True
-
-    # Shared worker limit for parallel fitting and pivot comparison (1 = sequential).
-    max_workers: int | None = 1
-
-    # Memory sampling interval in seconds while tracking stage peak RSS.
-    memory_poll_interval: float = 0.05
 
 
 # ---------- END OF USER INPUT --------------------------------------------
@@ -111,13 +96,69 @@ class SweepConfig:
 _LOG_LOCK = threading.Lock()
 _METRICS_LOCK = threading.RLock()
 _TELEMETRY_FILE_LOCK = threading.Lock()
-
+_STDOUT_ORIG = sys.stdout
+_FD_REDIRECT_LOCK = threading.Lock()
 
 def _log(stage: str, message: str, worker: int | None = None) -> None:
     worker_prefix = f"[w{worker}]" if worker is not None else ""
     with _LOG_LOCK:
-        print(f"[{stage}]{worker_prefix} {message}", flush=True)
+        print(f"[{stage}]{worker_prefix} {message}", file=_STDOUT_ORIG, flush=True)
 
+@contextmanager
+def _suppress_output(suppress: bool, redirect_c_stdout: bool = True):
+    if not suppress:
+        yield
+        return
+
+    sink = io.StringIO()
+    with _FD_REDIRECT_LOCK:
+        prev_sys_stdout = sys.stdout
+        sys.stdout = sink
+
+        saved_fd1: int | None = None
+        devnull_fd: int | None = None
+        if redirect_c_stdout:
+            try:
+                prev_sys_stdout.flush()
+                saved_fd1 = os.dup(1)
+                devnull_fd = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(devnull_fd, 1)
+            except OSError:
+                if devnull_fd is not None:
+                    try:
+                        os.close(devnull_fd)
+                    except OSError:
+                        pass
+                    devnull_fd = None
+                if saved_fd1 is not None:
+                    try:
+                        os.close(saved_fd1)
+                    except OSError:
+                        pass
+                    saved_fd1 = None
+
+        try:
+            yield
+        finally:
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+            sys.stdout = prev_sys_stdout
+
+            if saved_fd1 is not None:
+                try:
+                    os.dup2(saved_fd1, 1)
+                finally:
+                    try:
+                        os.close(saved_fd1)
+                    except OSError:
+                        pass
+            if devnull_fd is not None:
+                try:
+                    os.close(devnull_fd)
+                except OSError:
+                    pass
 
 def _format_bytes(num_bytes: int | None) -> str:
     if num_bytes is None:
@@ -131,28 +172,114 @@ def _format_bytes(num_bytes: int | None) -> str:
     return f"{num_bytes} B"
 
 
-def _os_peak_rss_bytes() -> int | None:
-    if hasattr(resource, "getrusage"):
-        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if rss > 0:
-            if sys.platform == "darwin":
-                return int(rss)
-            return int(rss) * 1024
+def _process_rss_bytes(pid: int) -> int | None:
+    """Return current RSS in bytes for a specific PID on Linux, or None if unavailable."""
+    statm_path = Path(f"/proc/{pid}/statm")
+    try:
+        parts = statm_path.read_text(encoding="utf-8").split()
+        if len(parts) >= 2:
+            rss_pages = int(parts[1])
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if rss_pages > 0 and page_size > 0:
+                return rss_pages * int(page_size)
+    except (OSError, ValueError):
+        pass
+
+    status_path = Path(f"/proc/{pid}/status")
+    try:
+        for line in status_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+    except (OSError, ValueError):
+        pass
+
     return None
 
 
-def _current_rss_bytes() -> int | None:
-    statm_path = Path("/proc/self/statm")
+def _child_pids(pid: int) -> list[int]:
+    """Return direct child PIDs for `pid` on Linux using /proc task children."""
+    children: list[int] = []
+    task_dir = Path(f"/proc/{pid}/task")
     try:
-        if statm_path.is_file():
-            parts = statm_path.read_text(encoding="utf-8").split()
-            if len(parts) >= 2:
-                rss_pages = int(parts[1])
-                page_size = os.sysconf("SC_PAGE_SIZE")
-                if rss_pages > 0 and page_size > 0:
-                    return rss_pages * int(page_size)
+        for tid_entry in task_dir.iterdir():
+            children_path = tid_entry / "children"
+            try:
+                raw = children_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            for token in raw.split():
+                try:
+                    child_pid = int(token)
+                except ValueError:
+                    continue
+                if child_pid > 0 and child_pid not in children:
+                    children.append(child_pid)
     except OSError:
         pass
+    return children
+
+
+def _descendant_pids(root_pid: int | None = None) -> list[int]:
+    """Return all live descendant PIDs under `root_pid` (excluding `root_pid` itself)."""
+    start_pid = os.getpid() if root_pid is None else root_pid
+    visited: set[int] = {start_pid}
+    descendants: list[int] = []
+    queue: list[int] = _child_pids(start_pid)
+
+    while queue:
+        pid = queue.pop(0)
+        if pid in visited:
+            continue
+        visited.add(pid)
+        descendants.append(pid)
+        queue.extend(_child_pids(pid))
+
+    return descendants
+
+
+def _tree_rss_bytes(root_pid: int | None = None) -> int | None:
+    """Sum current live RSS across `root_pid` and all active descendant processes."""
+    pid = os.getpid() if root_pid is None else root_pid
+    total = 0
+    found_any = False
+
+    for target_pid in [pid, *_descendant_pids(pid)]:
+        rss = _process_rss_bytes(target_pid)
+        if rss is not None:
+            total += rss
+            found_any = True
+
+    if found_any:
+        return total
+    return _current_rss_bytes()
+
+
+def _os_peak_rss_bytes() -> int | None:
+    if not hasattr(resource, "getrusage"):
+        return None
+    scale = 1 if sys.platform == "darwin" else 1024
+    peaks: list[int] = []
+
+    self_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if self_rss > 0:
+        peaks.append(int(self_rss) * scale)
+
+    if hasattr(resource, "RUSAGE_CHILDREN"):
+        child_rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        if child_rss > 0:
+            peaks.append(int(child_rss) * scale)
+
+    return max(peaks) if peaks else None
+
+
+def _current_rss_bytes() -> int | None:
+    rss = _process_rss_bytes(os.getpid())
+    if rss is not None:
+        return rss
     return _os_peak_rss_bytes()
 
 
@@ -162,18 +289,24 @@ class _RssPoller(threading.Thread):
         self.interval = max(0.005, float(interval))
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
-        self._peak_bytes: int | None = _current_rss_bytes()
+        self._peak_bytes: int | None = _tree_rss_bytes()
+
+    def _sample_tree(self) -> int | None:
+        live_tree = _tree_rss_bytes()
+        os_peak = _os_peak_rss_bytes()
+        candidates = [v for v in (live_tree, os_peak) if v is not None]
+        return max(candidates) if candidates else None
 
     def run(self) -> None:
         while not self._stop_event.wait(self.interval):
-            sample = _current_rss_bytes()
+            sample = self._sample_tree()
             if sample is not None:
                 with self._lock:
                     if self._peak_bytes is None or sample > self._peak_bytes:
                         self._peak_bytes = sample
 
     def peak_bytes(self) -> int | None:
-        sample = _current_rss_bytes()
+        sample = self._sample_tree()
         with self._lock:
             if sample is not None and (self._peak_bytes is None or sample > self._peak_bytes):
                 self._peak_bytes = sample
@@ -183,7 +316,7 @@ class _RssPoller(threading.Thread):
         self._stop_event.set()
         self.join(timeout=max(0.2, self.interval * 4))
         return self.peak_bytes()
-
+    
 
 @dataclass
 class SweepReport:
@@ -267,6 +400,7 @@ class _TelemetryTracker:
         self._overall_peak_bytes: int | None = _os_peak_rss_bytes() or _current_rss_bytes()
         self.step_telemetry: list[dict[str, object]] = []
 
+
     def record_step(
         self,
         stage: str,
@@ -275,7 +409,7 @@ class _TelemetryTracker:
         worker: int | None = None,
         status: str = "ok",
     ) -> dict[str, object]:
-        curr_rss = _current_rss_bytes()
+        curr_rss = _tree_rss_bytes()
         with _METRICS_LOCK:
             self.task_timings_seconds[step] = elapsed_seconds
             self._record_peak(stage, curr_rss)
@@ -302,30 +436,10 @@ class _TelemetryTracker:
         )
         return record
 
-    
-    def write_summary_line(
-        self,
-        stage: str,
-        duration_seconds: float,
-        stage_peak_bytes: int | None,
-    ) -> None:
-        overall_peak = self.peak_memory_bytes()
-        _append_telemetry_record(
-            self.telemetry_path,
-            {
-                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                "stage": stage,
-                "duration_seconds": duration_seconds,
-                "peak_memory_bytes": stage_peak_bytes,
-                "peak_memory_human": _format_bytes(stage_peak_bytes),
-                "overall_peak_memory_bytes": overall_peak,
-                "overall_peak_memory_human": _format_bytes(overall_peak),
-            },
-        )
 
     def _record_peak(self, stage: str, polled_peak: int | None) -> int | None:
         os_peak = _os_peak_rss_bytes()
-        curr_rss = _current_rss_bytes()
+        curr_rss = _tree_rss_bytes()
         stage_candidates = [v for v in (polled_peak, curr_rss, os_peak) if v is not None]
         stage_peak = max(stage_candidates) if stage_candidates else None
 
@@ -345,6 +459,49 @@ class _TelemetryTracker:
                 self.peak_memory_by_stage_bytes[stage] = prev_stage
 
             return stage_peak
+
+
+    def record_task(self, name: str, elapsed_seconds: float) -> None:
+        curr_rss = _tree_rss_bytes()
+        with _METRICS_LOCK:
+            self.task_timings_seconds[name] = elapsed_seconds
+            self._record_peak("fits", curr_rss)
+
+
+    def peak_memory_bytes(self) -> int | None:
+        candidates = [
+            value
+            for value in (
+                self._overall_peak_bytes,
+                _os_peak_rss_bytes(),
+                _tree_rss_bytes(),
+            )
+            if value is not None
+        ]
+        with _METRICS_LOCK:
+            self._overall_peak_bytes = max(candidates) if candidates else None
+            return self._overall_peak_bytes
+
+
+    def write_summary_line(
+        self,
+        stage: str,
+        duration_seconds: float,
+        stage_peak_bytes: int | None,
+    ) -> None:
+        overall_peak = self.peak_memory_bytes()
+        _append_telemetry_record(
+            self.telemetry_path,
+            {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "stage": stage,
+                "duration_seconds": duration_seconds,
+                "peak_memory_bytes": stage_peak_bytes,
+                "peak_memory_human": _format_bytes(stage_peak_bytes),
+                "overall_peak_memory_bytes": overall_peak,
+                "overall_peak_memory_human": _format_bytes(overall_peak),
+            },
+        )
 
     @contextmanager
     def stage(self, name: str):
@@ -367,26 +524,6 @@ class _TelemetryTracker:
                 f"(overall peak={_format_bytes(self._overall_peak_bytes)}).",
             )
 
-    def record_task(self, name: str, elapsed_seconds: float) -> None:
-        curr_rss = _current_rss_bytes()
-        with _METRICS_LOCK:
-            self.task_timings_seconds[name] = elapsed_seconds
-            self._record_peak("fits", curr_rss)
-
-    def peak_memory_bytes(self) -> int | None:
-        candidates = [
-            value
-            for value in (
-                self._overall_peak_bytes,
-                _os_peak_rss_bytes(),
-                _current_rss_bytes(),
-            )
-            if value is not None
-        ]
-        with _METRICS_LOCK:
-            self._overall_peak_bytes = max(candidates) if candidates else None
-            return self._overall_peak_bytes
-
 
 def _model_name(size: int, method: str, kernel: str) -> str:
     return f"n{size}_{method}_{kernel}"
@@ -405,14 +542,14 @@ def _input_filters(cfg: SweepConfig) -> dict[str, tuple[float | None, float | No
     }
 
 
-def _comparison_combinations(cfg: SweepConfig) -> list[tuple[str, ...]]:
+def _comparison_combinations(cfg: SweepConfig, verbose: bool = True) -> list[tuple[str, ...]]:
     columns = list(dict.fromkeys([*cfg.comparison_columns, *cfg.comparison_extra_columns]))
     requested_combinations: list[tuple[str, ...] | list[str]] = [(column,) for column in columns]
     requested_combinations.extend(combinations(columns, 2))
     requested_combinations.extend(cfg.comparison_extra_combinations)
     return data_comparison._normalize_combinations(
         requested_combinations,
-        verbose=cfg.comparison_verbose,
+        verbose=verbose,
     )
 
 
@@ -431,6 +568,7 @@ def _validate_comparison_combinations(
                     f"Comparison expression {expression!r} references unknown "
                     f"column(s): {sorted(missing_columns)!r}."
                 )
+
 
 def _required_comparison_columns(
     comparison_combinations: list[tuple[str, ...]],
@@ -459,6 +597,7 @@ def _load_filtered_input_df(
     cfg: SweepConfig,
     comparison_combinations: list[tuple[str, ...]],
     telemetry: _TelemetryTracker | None = None,
+    chunk_size: int | None = None,
 ) -> pd.DataFrame:
     # Validate and compute projected columns upfront so empty filter results still validate formulas.
     target_cols = _required_comparison_columns(
@@ -471,9 +610,9 @@ def _load_filtered_input_df(
     read_start = time.perf_counter()
     for chunk in data_augmentation.iter_df_chunks_from_mcpl(
         input_path,
-        n=-1,
-        chunk_size=cfg.input_chunk_size,
-        columns=None,
+        n=cfg.input_particle_cap if cfg.input_particle_cap is not None else -1,
+        chunk_size=chunk_size if chunk_size is not None else cfg.input_chunk_size,
+        columns=target_cols,
         particle_type=cfg.input_particle_type,
         range_filters=range_filters,
     ):
@@ -523,6 +662,7 @@ def _load_filtered_input_df(
     )
     return input_df
 
+
 def _normalize_override_key(key: object) -> tuple[int, str, str]:
     if not isinstance(key, (tuple, list)) or len(key) != 3:
         raise ValueError(
@@ -543,13 +683,13 @@ def _staging_mcpl_path(output_directory: Path, target_path: Path) -> Path:
 
 
 def _atomic_write_subsample_mcpl(
-    sample_df: pd.DataFrame, target_path: Path, output_directory: Path
+    sample_df: pd.DataFrame, target_path: Path, output_directory: Path, verbose=True,
 ) -> None:
     tmp_path = _staging_mcpl_path(output_directory, target_path)
     if tmp_path.exists():
         tmp_path.unlink()
     try:
-        data_augmentation.write_df_to_mcpl(sample_df, tmp_path, force=True)
+        data_augmentation.write_df_to_mcpl(sample_df, tmp_path, force=True, verbose=verbose)
         tmp_path.replace(target_path)
     except Exception:
         if tmp_path.exists():
@@ -582,8 +722,14 @@ def _atomic_resample_mcpl(
         raise
 
 
-def _validate_config(cfg: SweepConfig) -> None:
-    if cfg.output_directory is None:
+def _validate_config(
+    cfg: SweepConfig,
+    output_directory: Path | None,
+    input_chunk_size: int,
+    max_workers: int | None,
+    memory_poll_interval: float,
+) -> dict[tuple[int, str, str], dict[str, object]]:
+    if output_directory is None:
         raise ValueError("output_directory must not be None.")
     if cfg.input_mcpl_path is None:
         raise ValueError("input_mcpl_path must not be None.")
@@ -591,9 +737,9 @@ def _validate_config(cfg: SweepConfig) -> None:
     if not input_path.is_file():
         raise FileNotFoundError(f"Input MCPL file does not exist: {input_path}")
     if (
-        isinstance(cfg.input_chunk_size, bool)
-        or not isinstance(cfg.input_chunk_size, Integral)
-        or cfg.input_chunk_size <= 0
+        isinstance(input_chunk_size, bool)
+        or not isinstance(input_chunk_size, Integral)
+        or input_chunk_size <= 0
     ):
         raise ValueError("input_chunk_size must be a positive integer.")
     if cfg.input_particle_cap is not None and (
@@ -609,13 +755,13 @@ def _validate_config(cfg: SweepConfig) -> None:
         raise ValueError("subsample_sizes must contain positive integers.")
     if not cfg.bandwidth_methods or not cfg.kernels:
         raise ValueError("bandwidth_methods and kernels must not be empty.")
-    if cfg.max_workers is not None and (
-        isinstance(cfg.max_workers, bool)
-        or not isinstance(cfg.max_workers, Integral)
-        or cfg.max_workers <= 0
+    if max_workers is not None and (
+        isinstance(max_workers, bool)
+        or not isinstance(max_workers, Integral)
+        or max_workers <= 0
     ):
         raise ValueError("max_workers must be a positive integer or None.")
-    if cfg.memory_poll_interval <= 0:
+    if memory_poll_interval <= 0:
         raise ValueError("memory_poll_interval must be positive.")
 
     valid_combinations = {
@@ -650,12 +796,13 @@ def _validate_config(cfg: SweepConfig) -> None:
                 f"invalid combination: {combination!r}"
             )
         normalized_overrides[combination] = overrides
-    cfg.fit_overrides = normalized_overrides
 
     if cfg.input_geometry is None and (
         cfg.input_importance is not None or cfg.input_scaling is not None
     ):
         raise ValueError("input_importance and input_scaling require input_geometry.")
+
+    return normalized_overrides
 
 
 def _fit_chain_for_size_and_method(
@@ -663,6 +810,8 @@ def _fit_chain_for_size_and_method(
     output_directory: Path,
     size: int,
     method: str,
+    verbose: bool = True,
+    fit_overrides: dict[tuple[int, str, str], dict[str, object]] | None = None,
     telemetry: _TelemetryTracker | None = None,
     worker_index: int | None = None,
 ) -> tuple[int, int, int]:
@@ -681,7 +830,8 @@ def _fit_chain_for_size_and_method(
             "scaling": cfg.input_scaling,
             "importance": cfg.input_importance,
         }
-        combination_overrides = cfg.fit_overrides.get((int(size), method, kernel), {})
+        overrides_map = fit_overrides if fit_overrides is not None else cfg.fit_overrides
+        combination_overrides = overrides_map.get((int(size), method, kernel), {})
         if previous_successful_fit is not None:
             fit_options.update(
                 {
@@ -728,22 +878,23 @@ def _fit_chain_for_size_and_method(
             worker=worker_index,
         )
         try:
-            model_xml_path, _ = data_augmentation.fit(
-                mcpl_file_path=sample_path,
-                xml_file_path=model_path,
-                bw_file_path=bw_path,
-                overwrite=False,
-                pt=cfg.input_particle_type,
-                trasl=cfg.input_trasl,
-                rot=cfg.input_rot,
-                switch_x2z=cfg.input_switch_x2z,
-                geometry=cfg.input_geometry,
-                bw=method,
-                J=cfg.input_j,
-                kernel=kernel,
-                verbose=cfg.fit_verbose,
-                **fit_options,
-            )
+            with _suppress_output(not verbose, redirect_c_stdout=True):
+                model_xml_path, _ = data_augmentation.fit(
+                    mcpl_file_path=sample_path,
+                    xml_file_path=model_path,
+                    bw_file_path=bw_path,
+                    overwrite=False,
+                    pt=cfg.input_particle_type,
+                    trasl=cfg.input_trasl,
+                    rot=cfg.input_rot,
+                    switch_x2z=cfg.input_switch_x2z,
+                    geometry=cfg.input_geometry,
+                    bw=method,
+                    J=cfg.input_j,
+                    kernel=kernel,
+                    verbose=verbose,
+                    **fit_options,
+                )
         except Exception as exc:
             failed += 1
             fit_elapsed = time.perf_counter() - step_start
@@ -778,25 +929,46 @@ def _fit_chain_for_size_and_method(
     return created, skipped, failed
 
 
-def run_sweep(cfg: SweepConfig) -> SweepReport:
-    _validate_config(cfg)
+def run_sweep(
+    cfg: SweepConfig,
+    output_directory: Path | None = None,
+    max_workers: int | None = 1,
+    subsample_verbose: bool = True,
+    fit_verbose: bool = True,
+    resample_verbose: bool = True,
+    comparison_verbose: bool = True,
+    memory_poll_interval: float = 0.05,
+    input_chunk_size: int = 100_000,
+) -> SweepReport:
+    normalized_overrides = _validate_config(
+        cfg,
+        output_directory=output_directory,
+        input_chunk_size=input_chunk_size,
+        max_workers=max_workers,
+        memory_poll_interval=memory_poll_interval,
+    )
     total_start = time.perf_counter()
 
-    comparison_combinations = _comparison_combinations(cfg)
+    comparison_combinations = _comparison_combinations(cfg, verbose=comparison_verbose)
     input_path = Path(cfg.input_mcpl_path)  # type: ignore[arg-type]
-    output_directory = Path(cfg.output_directory)  # type: ignore[arg-type]
-    results_path = output_directory / cfg.results_filename
-    output_directory.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(output_directory)  # type: ignore[arg-type]
+    results_path = out_dir / "comparisons.csv"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    telemetry_path = results_path.with_name(f"{results_path.stem}_telemetry.jsonl")
+    telemetry_path = results_path.with_name("telemetry.jsonl")
     telemetry = _TelemetryTracker(
-        poll_interval=cfg.memory_poll_interval,
+        poll_interval=memory_poll_interval,
         telemetry_path=telemetry_path,
     )
 
     with telemetry.stage("input"):
         _log("input", "Reading and filtering reference data in chunks.")
-        input_df = _load_filtered_input_df(input_path, cfg, comparison_combinations)
+        input_df = _load_filtered_input_df(
+            input_path,
+            cfg,
+            comparison_combinations,
+            chunk_size=input_chunk_size,
+        )
         if input_df.empty:
             raise ValueError("No input particles remain after filtering and applying the cap.")
         resample_size = len(input_df)
@@ -813,7 +985,7 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
         subsamples_skipped = 0
         for size_index, size in enumerate(cfg.subsample_sizes):
             step_start = time.perf_counter()
-            sample_path = output_directory / f"subsample_n{size}.mcpl.gz"
+            sample_path = out_dir / f"subsample_n{size}.mcpl.gz"
             if sample_path.is_file():
                 subsamples_skipped += 1
                 _log("subsamples", f"Skipping existing subsample: {sample_path}")
@@ -830,7 +1002,12 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                 replace=False,
                 random_state=sample_seed,
             )
-            _atomic_write_subsample_mcpl(sample_df, sample_path, output_directory)
+            _atomic_write_subsample_mcpl(
+                sample_df,
+                sample_path,
+                out_dir,
+                verbose=subsample_verbose,
+            )
             del sample_df
             subsamples_created += 1
             _log("subsamples", f"Finished: {sample_path}")
@@ -856,16 +1033,27 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
             for method in cfg.bandwidth_methods
         ]
 
-        if cfg.max_workers == 1:
+        if max_workers == 1:
             for size, method in fit_chains:
                 c, s, f = _fit_chain_for_size_and_method(
-                    cfg, output_directory, size, method, telemetry=telemetry, worker_index=None
+                    cfg,
+                    out_dir,
+                    size,
+                    method,
+                    verbose=fit_verbose,
+                    fit_overrides=normalized_overrides,
+                    telemetry=telemetry,
+                    worker_index=None,
                 )
                 fits_created += c
                 fits_skipped += s
                 fits_failed += f
         else:
-            worker_pool = len(fit_chains) if cfg.max_workers is None else min(cfg.max_workers, len(fit_chains))
+            worker_pool = (
+                len(fit_chains)
+                if max_workers is None
+                else min(max_workers, len(fit_chains))
+            )
             worker_ids: Queue[int] = Queue()
             for wid in range(1, max(1, worker_pool) + 1):
                 worker_ids.put(wid)
@@ -875,16 +1063,18 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                 try:
                     return _fit_chain_for_size_and_method(
                         cfg,
-                        output_directory,
+                        out_dir,
                         size,
                         method,
+                        verbose=fit_verbose,
+                        fit_overrides=normalized_overrides,
                         telemetry=telemetry,
                         worker_index=wid,
                     )
                 finally:
                     worker_ids.put(wid)
 
-            with ThreadPoolExecutor(max_workers=cfg.max_workers) as executor:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [
                     executor.submit(_submit_chain, size, method)
                     for size, method in fit_chains
@@ -910,8 +1100,8 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
             for method in cfg.bandwidth_methods:
                 for kernel in cfg.kernels:
                     stem = _model_name(size, method, kernel)
-                    model_path = output_directory / f"{stem}.xml"
-                    resample_path = output_directory / f"{stem}_resampled.mcpl.gz"
+                    model_path = out_dir / f"{stem}.xml"
+                    resample_path = out_dir / f"{stem}_resampled.mcpl.gz"
                     resample_start = time.perf_counter()
                     if resample_path.is_file():
                         resamples_skipped += 1
@@ -937,8 +1127,8 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                             model_path=model_path,
                             target_path=resample_path,
                             amount=resample_size,
-                            output_directory=output_directory,
-                            verbose=cfg.resample_verbose,
+                            output_directory=out_dir,
+                            verbose=resample_verbose,
                         )
                     except Exception as exc:
                         resamples_failed += 1
@@ -965,8 +1155,7 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
             for kernel in cfg.kernels:
                 for size in cfg.subsample_sizes:
                     resample_path = (
-                        output_directory
-                        / f"{_model_name(size, method, kernel)}_resampled.mcpl.gz"
+                        out_dir / f"{_model_name(size, method, kernel)}_resampled.mcpl.gz"
                     )
                     if resample_path.is_file():
                         available_pivots.append(
@@ -992,15 +1181,15 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
                 pivot_dfs=data_augmentation.iter_dfs_from_mcpl(
                     resample_paths,
                     columns=set(input_df.columns),
-                    chunk_size=cfg.input_chunk_size,
+                    chunk_size=input_chunk_size,
                 ),
                 reference_df=input_df,
                 columns=comparison_combinations,
                 metrics=cfg.comparison_metrics,
                 pivot_as_q=True,
                 scaling_factor=cfg.comparison_scaling_factor,
-                max_workers=cfg.max_workers,
-                verbose=cfg.comparison_verbose,
+                max_workers=max_workers,
+                verbose=comparison_verbose,
                 csv_path=results_path,
                 csv_metadata=pivot_meta,
             )
@@ -1025,3 +1214,8 @@ def run_sweep(cfg: SweepConfig) -> SweepReport:
         peak_memory_bytes=peak_bytes,
         peak_memory_by_stage_bytes=telemetry.peak_memory_by_stage_bytes,
     )
+
+
+
+
+
