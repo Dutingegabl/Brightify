@@ -27,12 +27,12 @@ from brightify.data_comparison import *
 from xml.etree.ElementTree import parse
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Union
-from multiprocessing import get_context
 import os
 import sys
 import tempfile
 import traceback
-import time
+from contextlib import closing
+
 
 # ----- CONSTANTS -----
 
@@ -260,8 +260,15 @@ def run_isolated(
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
 
         if message is not None and not mute and message.get("stdout"):
-            sys.stdout.buffer.write(message["stdout"])
-            sys.stdout.buffer.flush()
+            out_bytes = message["stdout"]
+            buffer = getattr(sys.stdout, "buffer", None)
+            if buffer is not None:
+                buffer.write(out_bytes)
+                buffer.flush()
+            else:
+                encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+                sys.stdout.write(out_bytes.decode(encoding, errors="replace"))
+                sys.stdout.flush()
 
         # If the child crashed (e.g., segfault, abort, or non-zero exit without
         # sending a normal completion message), raise a clear Python error.
@@ -591,27 +598,26 @@ def iter_df_chunks_from_mcpl(
         return
 
     blocklength = chunk_size if n == -1 else max(1, min(n, chunk_size))
-    gen_file = mcpl.MCPLFile(str(Path(mcpl_file_path).absolute()), blocklength=blocklength)
 
     emitted = 0
-    for p in gen_file.particle_blocks:
-        df = _block_to_df(p, read_cols)
-        df = _apply_chunk_filters(df, particle_type=particle_type, range_filters=range_filters)
-        if df.empty:
-            continue
-        df = df[output_cols]
-        if n != -1:
-            remaining = n - emitted
-            if remaining <= 0:
+    with mcpl.MCPLFile(str(Path(mcpl_file_path).absolute()), blocklength=blocklength) as gen_file:
+        for p in gen_file.particle_blocks:
+            df = _block_to_df(p, read_cols)
+            df = _apply_chunk_filters(df, particle_type=particle_type, range_filters=range_filters)
+            if df.empty:
+                continue
+            df = df[output_cols]
+            if n != -1:
+                remaining = n - emitted
+                if remaining <= 0:
+                    break
+                if len(df) > remaining:
+                    df = df.iloc[:remaining]
+            df = df.reset_index(drop=True)
+            emitted += len(df)
+            yield df
+            if n != -1 and emitted >= n:
                 break
-            if len(df) > remaining:
-                df = df.iloc[:remaining]
-        df = df.reset_index(drop=True)
-        emitted += len(df)
-        yield df
-        if n != -1 and emitted >= n:
-            break
-
 
 def read_df_from_mcpl(
     mcpl_file_path,
@@ -628,7 +634,7 @@ def read_df_from_mcpl(
     if int(n) == 0:
         return pd.DataFrame(columns=ordered_cols)
 
-    datas = list(
+    with closing(
         iter_df_chunks_from_mcpl(
             mcpl_file_path,
             n=int(n),
@@ -637,7 +643,8 @@ def read_df_from_mcpl(
             particle_type=particle_type,
             range_filters=range_filters,
         )
-    )
+    ) as chunk_iter:
+        datas = list(chunk_iter)
     if not datas:
         return pd.DataFrame(columns=ordered_cols)
     merged = pd.concat(datas, ignore_index=True)
@@ -1250,7 +1257,7 @@ def fit(mcpl_file_path, xml_file_path,
         if fit_succeeded: break
         if g is not no_grid:
             bw_kwargs["grid"] = g
-            if verbose: print("Using grid "+"str(g)")
+            if verbose: print("Using grid "+str(g))
         else:
             if verbose: print("Using no grid")
         try:
