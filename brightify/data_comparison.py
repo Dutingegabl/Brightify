@@ -539,15 +539,15 @@ def _normalize_metric_names(
         raise
 
 
-def _normalize_max_workers(max_workers: int | None, verbose: bool = False) -> int:
+def _normalize_n_workers(n_workers: int | None, verbose: bool = False) -> int:
     allowed_hint = "None or positive int (e.g. 1, 4, 8); bool or < 1 rejected."
-    if max_workers is None:
+    if n_workers is None:
         return 4
-    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
-        msg = f"Invalid max_workers={max_workers!r}."
+    if isinstance(n_workers, bool) or not isinstance(n_workers, int) or n_workers < 1:
+        msg = f"Invalid n_workers={n_workers!r}."
         _report_bad_input(verbose, msg, allowed_hint)
         raise ValueError(msg)
-    return max_workers
+    return n_workers
 
 
 def _scale_linear(
@@ -2005,7 +2005,7 @@ def evaluate_pivots_against_reference(
     metrics: Iterable[str] | str | None = None,
     pivot_as_q: bool = True,
     scaling_factor: float = 1.0,
-    max_workers: int | None = 1,
+    n_workers: int | None = 1,
     verbose: bool = False,
     csv_path: str | Path | None = None,
     csv_metadata: Iterable[Mapping[str, object]] | None = None,
@@ -2014,7 +2014,7 @@ def evaluate_pivots_against_reference(
     allowed_hint = (
         "non-empty iterable of non-empty DataFrames for pivot_dfs, a non-empty DataFrame for "
         "reference_df, valid columns/formulas, optional subset of metric names, and "
-        "optional positive int max_workers."
+        "optional positive int n_workers."
     )
     csv_file: IO[str] | None = None
     io_lock = threading.Lock()
@@ -2022,7 +2022,7 @@ def evaluate_pivots_against_reference(
         if isinstance(pivot_dfs, (str, bytes)) or not isinstance(pivot_dfs, Iterable):
             raise ValueError("pivot_dfs must be a non-empty iterable of DataFrames.")
 
-        workers = _normalize_max_workers(max_workers, verbose=verbose)
+        n_workers = _normalize_n_workers(n_workers, verbose=verbose)
         pivot_iter = iter(pivot_dfs)
         combos = _normalize_combinations(columns, verbose=verbose)
         selected_names = _normalize_metric_names(metrics, verbose=verbose)
@@ -2120,7 +2120,7 @@ def evaluate_pivots_against_reference(
         _log_comparison_progress(
             verbose,
             f"Starting {len(selected_names)} metric(s) across {len(combos)} "
-            f"column combination(s) with max_workers={workers}; "
+            f"column combination(s) with n_workers={n_workers}; "
             f"reference has {len(reference_df)} rows.",
             lock=io_lock,
         )
@@ -2167,7 +2167,7 @@ def evaluate_pivots_against_reference(
                 p_meta = {}
             return piv_idx, piv_df, p_meta
 
-        if workers == 1:
+        if n_workers == 1:
             for pivot_index, piv_df in enumerate(pivot_iter, start=1):
                 p_idx, p_df, p_meta = _next_pivot_task(pivot_index, piv_df)
                 piv_res = _evaluate_single_pivot(
@@ -2190,7 +2190,7 @@ def evaluate_pivots_against_reference(
                     indexed_results[p_idx] = piv_res
         else:
             worker_ids: Queue[int] = Queue()
-            for wid in range(1, workers + 1):
+            for wid in range(1, n_workers + 1):
                 worker_ids.put(wid)
 
             def _run_pivot_with_worker(
@@ -2221,9 +2221,9 @@ def evaluate_pivots_against_reference(
 
             active: dict[Future[dict[str, MetricResult]], int] = {}
             pivot_enumerator = enumerate(pivot_iter, start=1)
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
                 while True:
-                    while len(active) < workers:
+                    while len(active) < n_workers:
                         try:
                             pivot_index, piv_df = next(pivot_enumerator)
                         except StopIteration:
