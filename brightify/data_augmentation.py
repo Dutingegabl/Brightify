@@ -723,6 +723,7 @@ def write_df_to_mcpl(
     double_prec: bool = False,
     force: bool = False,
     verbose = True,
+    safe_dirs = True,
 ) -> None:
     """Write a DataFrame to an MCPL file using KDSource.
 
@@ -737,7 +738,10 @@ def write_df_to_mcpl(
         Request double precision for the MCPL output.
     force : bool, default False
         Overwrite an existing destination file.
-
+    safe_dirs : bool, default True
+        If True: if all directions (ux, uy, uz) in the input data are zero, or missing
+        (and defaulting to zero unless the constant on module level is changed),
+        then uz=1.0 is written. Or else the underlying writing method fails.
     Notes
     -----
     Missing standard fields are populated from ``ALL_MCPL_COLS_DEFAULT_VALUES``.
@@ -759,12 +763,30 @@ def write_df_to_mcpl(
             write_data[col] = np.full(N, default)
         else:
             write_data[col] = None
+    write_uz_1 = False
+    if safe_dirs and N > 0:
+        dirs_present = [col for col in ("ux", "uy", "uz") if col in data.columns]
+        if not dirs_present:
+            write_uz_1 = True
+        else:
+            write_uz_1 = bool(data[dirs_present].fillna(0).eq(0).to_numpy().all())
+    if write_uz_1:
+        write_data["uz"] = np.ones(N, dtype=np.float64)
+    
     # call the write_mcpl method using the run_isolated wrapper to avoid kernel crash and see reasons for failure (e.g. bad columns, negative energy etc.)
     run_isolated(kds.write_mcpl, mute=(not verbose), filename=str(Path(mcpl_file_path).absolute()), **write_data, double_prec=double_prec, force=force)
 
 
 # ----- 3. -----
-def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for_neutrons=True, prefer_cartesian_output: bool = True):
+
+def automatic_metrics(
+    df: pd.DataFrame,
+    trasl=None,
+    rot=None,
+    use_wavelength_for_neutrons: bool = True,
+    prefer_cartesian_output: bool = True,
+    allow_guide: bool = True,
+):
     """Infer KDSource geometry metrics from an MCPL particle DataFrame.
 
     The coordinates and directions may first be translated and/or rotated.
@@ -783,10 +805,12 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
         as a quaternion, a 3-vector as a rotation vector, and a 3x3 array as
         a rotation matrix.
     use_wavelength_for_neutrons : bool, default True
-        Use the wavelength metric for low-energy neutron-like samples.
+        Use ``Wavelength`` for low-energy neutron-like samples.
     prefer_cartesian_output : bool, default True
         Prefer ``SurfCircle`` instead of radial ``SurfR``/``SurfR2`` metrics
-        for planar circular data.
+        for planar circular/annular data.
+    allow_guide : bool, default True
+        Allow selecting ``Guide`` for forward-propagating 3D beam-like data.
 
     Returns
     -------
@@ -800,50 +824,48 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
     missing = required.difference(df.columns)
     if missing:
         raise ValueError(f"Missing required columns: {sorted(missing)!r}")
+
     weights = np.asarray(df["weight"].to_numpy(dtype=np.float64, copy=True))
     if weights.size != len(df) or np.any(~np.isfinite(weights)) or np.any(weights < 0):
         raise ValueError("weight must contain finite, non-negative values.")
-    if not np.isfinite(weights.sum()) or weights.sum() <= 0:
+    w_sum = float(np.sum(weights))
+    if not np.isfinite(w_sum) or w_sum <= 0:
         raise ValueError("weight must have a positive finite sum.")
-    
+
     # ---------------------------------------------------------
     # 1. Apply User Transformation (trasl & rot) to Data First
     # ---------------------------------------------------------
-    ekin_vals = df["ekin"].to_numpy(dtype=np.float64, copy=False)
-    time_vals = df["time"].to_numpy(dtype=np.float64, copy=False)
+    ekin_vals = df["ekin"].to_numpy(dtype=np.float64, copy=True)
+    time_vals = df["time"].to_numpy(dtype=np.float64, copy=True)
     pos = df[["x", "y", "z"]].to_numpy(dtype=np.float64, copy=True)
     dir_vecs = df[["ux", "uy", "uz"]].to_numpy(dtype=np.float64, copy=True)
+
     numerical_values = np.column_stack((ekin_vals, pos, dir_vecs, time_vals))
     if np.any(~np.isfinite(numerical_values)):
         raise ValueError("Particle geometry columns must contain only finite values.")
-    
+
     if rot is not None and not isinstance(rot, st.Rotation):
-        rot = np.array(rot)
-        if rot.shape == (4,):
-            rot = st.Rotation.from_quat(rot)
-        elif rot.shape == (3, 3):
-            rot = st.Rotation.from_matrix(rot)
-        elif rot.shape == (3,):
-            rot = st.Rotation.from_rotvec(rot)
+        rot_arr = np.asarray(rot, dtype=np.float64)
+        if rot_arr.shape == (4,):
+            rot = st.Rotation.from_quat(rot_arr)
+        elif rot_arr.shape == (3, 3):
+            rot = st.Rotation.from_matrix(rot_arr)
+        elif rot_arr.shape == (3,):
+            rot = st.Rotation.from_rotvec(rot_arr)
         else:
             raise ValueError("Invalid rot format supplied.")
 
     if trasl is not None:
         trasl_arr = np.asarray(trasl, dtype=np.float64)
-        if trasl_arr.size != 3 or ~np.isfinite(trasl_arr).all():
+        if trasl_arr.size != 3 or not np.all(np.isfinite(trasl_arr)):
             raise ValueError("trasl must contain exactly three finite values.")
-        trasl_arr = trasl_arr.reshape(1, 3)
-        pos -= trasl_arr
-    
+        pos -= trasl_arr.reshape(1, 3)
+
     if rot is not None:
         pos = rot.apply(pos, inverse=True)
         dir_vecs = rot.apply(dir_vecs, inverse=True)
 
-    transformed_data = numerical_values
-    transformed_data[:, 0] = ekin_vals
-    transformed_data[:, 1:4] = pos
-    transformed_data[:, 4:7] = dir_vecs
-    transformed_data[:, 7] = time_vals
+    transformed_data = np.column_stack((ekin_vals, pos, dir_vecs, time_vals))
 
     # ---------------------------------------------------------
     # 2. Compute Variable Weighted Variances in Aligned Frame
@@ -853,113 +875,153 @@ def automatic_metrics(df: pd.DataFrame, trasl=None, rot=None, use_wavelength_for
         col_data = transformed_data[:, i]
         w_mean = np.average(col_data, weights=weights)
         w_var = np.average((col_data - w_mean) ** 2, weights=weights)
-        if w_var < 1e-14 or np.isnan(w_var):
-            is_variable[var] = False
-        else:
-            is_variable[var] = True
-            
+        is_variable[var] = bool(np.isfinite(w_var) and w_var >= 1e-14)
+
     x_val = pos[:, 0]
     y_val = pos[:, 1]
     z_val = pos[:, 2]
 
-    # ---------------------------------------------------------
-    # 3. Detect and Select Optimal Metrics & Build Importance List
-    # ---------------------------------------------------------
     metrics = []
 
-    # --- A. Energy Dimension (ekin) ---
+    # ---------------------------------------------------------
+    # 3A. Energy Dimension (Energy, Wavelength, Lethargy)
+    # ---------------------------------------------------------
     if is_variable["ekin"]:
         is_thermal_neutron = (
             use_wavelength_for_neutrons
-            and np.median(ekin_vals) < 1e-6
+            and float(np.median(ekin_vals)) < 1e-6
+            and bool(np.all(ekin_vals > 0))
         )
-        
         if is_thermal_neutron:
-            metrics.append(kds.geom.Wavelength()) # l
-        elif np.all(ekin_vals > 0) and (np.max(ekin_vals) / np.min(ekin_vals) > 10):
-            E0 = float(np.max(ekin_vals))
-            metrics.append(kds.geom.Lethargy(E0=E0))
+            metrics.append(kds.geom.Wavelength())
+        elif np.all(ekin_vals > 0) and (float(np.max(ekin_vals)) / float(np.min(ekin_vals)) > 10.0):
+            metrics.append(kds.geom.Lethargy(E0=float(np.max(ekin_vals))))
         else:
             metrics.append(kds.geom.Energy())
 
-    # --- B. Position & Direction Dimensions ---
+    # ---------------------------------------------------------
+    # 3B. Position & Direction Dimensions
+    #     (Guide, Vol, SurfXY, SurfCircle, SurfR, SurfR2,
+    #      Isotrop, Polar, PolarMu)
+    # ---------------------------------------------------------
     pos_active = is_variable["x"] or is_variable["y"] or is_variable["z"]
     xy_active = is_variable["x"] or is_variable["y"]
     z_is_constant = not is_variable["z"]
     dir_active = is_variable["ux"] or is_variable["uy"] or is_variable["uz"]
 
+    # Normalize direction vectors safely for spherical/polar checks
+    dir_norms = np.linalg.norm(dir_vecs, axis=1, keepdims=True)
+    unit_dirs = np.divide(
+        dir_vecs,
+        dir_norms,
+        out=np.zeros_like(dir_vecs),
+        where=dir_norms > 0,
+    )
+
+    uz_vals = unit_dirs[:, 2]
+    theta_vals = np.arccos(np.clip(uz_vals, -1.0, 1.0)) * (180.0 / np.pi)
+    theta_w_mean = float(np.average(theta_vals, weights=weights))
+    theta_w_std = float(np.sqrt(max(np.average((theta_vals - theta_w_mean) ** 2, weights=weights), 0.0)))
+
+    # Mean resultant length R in [0, 1]: near 0 => isotropic, near 1 => collimated
+    mean_dir_w = np.average(unit_dirs, axis=0, weights=weights)
+    resultant_length = float(np.linalg.norm(mean_dir_w))
+
     guide_added = False
-    if xy_active and not z_is_constant and dir_active:
-        xwidth = float(np.max(np.abs(x_val)) * 2)
-        yheight = float(np.max(np.abs(y_val)) * 2)
+    if (
+        allow_guide
+        and xy_active
+        and not z_is_constant
+        and dir_active
+        and float(np.average(uz_vals > 0.5, weights=weights)) > 0.8
+        and theta_w_std < 30.0
+    ):
+        xwidth = float(np.max(np.abs(x_val)) * 2.0)
+        yheight = float(np.max(np.abs(y_val)) * 2.0)
         zmax = float(np.max(z_val))
-        if xwidth > 0 and yheight > 0:
+        if xwidth > 0.0 and yheight > 0.0:
             metrics.append(kds.geom.Guide(xwidth=xwidth, yheight=yheight, zmax=zmax))
             guide_added = True
-    
+
     if not guide_added:
-        # Position Metric Selection
         if pos_active:
             if z_is_constant:
                 z_fixed = float(np.average(z_val, weights=weights))
                 xmin, xmax = float(np.min(x_val)), float(np.max(x_val))
                 ymin, ymax = float(np.min(y_val)), float(np.max(y_val))
-                
+
                 r_vals = np.sqrt(x_val**2 + y_val**2)
                 mean_r = float(np.average(r_vals, weights=weights))
-                variance_r = float(np.average((r_vals - mean_r) ** 2, weights=weights))
+                var_r = float(np.average((r_vals - mean_r) ** 2, weights=weights))
+                rho_min = float(np.min(r_vals))
+                rho_max = float(np.max(r_vals))
+
+                # Detect circular/annular support vs. rectangular XY support
                 is_polar = (
-                    np.sqrt(max(variance_r, 0.0)) < mean_r * 0.5
-                    and np.min(r_vals) == 0.0
+                    rho_max > 0.0
+                    and np.sqrt(max(var_r, 0.0)) < max(mean_r * 0.5, 1e-12)
+                    and (rho_min == 0.0 or rho_min > 0.1 * rho_max)
                 )
-                
+
                 if is_polar:
-                    rho_max = float(np.max(r_vals))
-                    
-                    # Choice 1: Do you want the metric variables to be polar (rho, psi)?
-                    # Use SurfR / SurfR2.
-                    # Choice 2: Do you want the metric variables to stay Cartesian (x, y) 
-                    # despite having a circular boundary? Use SurfCircle!
-                                        
                     if prefer_cartesian_output:
-                        metrics.append(kds.geom.SurfCircle(rho_min=0, rho_max=rho_max, z=z_fixed))
+                        metrics.append(
+                            kds.geom.SurfCircle(rho_min=rho_min, rho_max=rho_max, z=z_fixed)
+                        )
                     else:
-                        expected_mean_r2 = 0.5 * (rho_max ** 2)
-                        actual_mean_r2 = np.average(r_vals**2, weights=weights)
-                        
-                        if abs(actual_mean_r2 - expected_mean_r2) / expected_mean_r2 < 0.2:
-                            metrics.append(kds.geom.SurfR2(rho_min=0, rho_max=rho_max, z=z_fixed))
+                        denom = max(rho_max**2 - rho_min**2, 1e-12)
+                        expected_mean_r2 = rho_min**2 + 0.5 * denom
+                        actual_mean_r2 = float(np.average(r_vals**2, weights=weights))
+                        if expected_mean_r2 > 0.0 and abs(actual_mean_r2 - expected_mean_r2) / expected_mean_r2 < 0.2:
+                            metrics.append(
+                                kds.geom.SurfR2(rho_min=rho_min, rho_max=rho_max, z=z_fixed)
+                            )
                         else:
-                            metrics.append(kds.geom.SurfR(rho_min=0, rho_max=rho_max, z=z_fixed))
+                            metrics.append(
+                                kds.geom.SurfR(rho_min=rho_min, rho_max=rho_max, z=z_fixed)
+                            )
                 else:
-                    metrics.append(kds.geom.SurfXY(xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax, z=z_fixed))
+                    metrics.append(
+                        kds.geom.SurfXY(
+                            xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax, z=z_fixed
+                        )
+                    )
             else:
-                xmin, xmax = float(np.min(x_val)), float(np.max(x_val))
-                ymin, ymax = float(np.min(y_val)), float(np.max(y_val))
-                zmin, zmax = float(np.min(z_val)), float(np.max(z_val))
-                metrics.append(kds.geom.Vol(xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax, zmin=zmin, zmax=zmax))
-            
-        # Direction Metric Selection
+                metrics.append(
+                    kds.geom.Vol(
+                        xmin=float(np.min(x_val)),
+                        xmax=float(np.max(x_val)),
+                        ymin=float(np.min(y_val)),
+                        ymax=float(np.max(y_val)),
+                        zmin=float(np.min(z_val)),
+                        zmax=float(np.max(z_val)),
+                    )
+                )
+
         if dir_active:
-            uz_vals = dir_vecs[:, 2]
-            uz_clipped = np.clip(uz_vals, -1.0, 1.0)
-            theta_vals = np.arccos(uz_clipped) * (180.0 / np.pi)
-            theta_w_mean = np.average(theta_vals, weights=weights)
-            theta_w_std = np.sqrt(np.average((theta_vals - theta_w_mean) ** 2, weights=weights))
-            if theta_w_std < 15.0:
+            if resultant_length < 0.35 and theta_w_std > 35.0:
+                metrics.append(
+                    kds.geom.Isotrop(
+                        keep_xdir=not is_variable["ux"],
+                        keep_ydir=not is_variable["uy"],
+                        keep_zdir=not is_variable["uz"],
+                    )
+                )
+            elif theta_w_std < 15.0:
                 metrics.append(kds.geom.Polar())
             else:
-                metrics.append(kds.geom.PolarMu())                
+                metrics.append(kds.geom.PolarMu())
 
-    # --- C. Time Dimension (time) ---
+    # ---------------------------------------------------------
+    # 3C. Time Dimension (Time, Decade)
+    # ---------------------------------------------------------
     if is_variable["time"]:
-        if np.all(time_vals > 0) and (np.max(time_vals) / np.min(time_vals) > 10):
+        if np.all(time_vals > 0) and (float(np.max(time_vals)) / float(np.min(time_vals)) > 10.0):
             metrics.append(kds.geom.Decade())
         else:
             metrics.append(kds.geom.Time())
-    
-    return metrics
 
+    return metrics
 
 # ----- 4. -----
 
@@ -1187,7 +1249,8 @@ def fit(mcpl_file_path, xml_file_path,
     if "Geom" in copy_dict:
         geometry = copy_dict["Geom"]
     if geometry is None:
-        parts, ws = plist.get(N=-1) # this already has trasl and rot applied.
+        plist_N = plist.N
+        parts, ws = plist.get(N=min(plist_N,100000)) # this already has trasl and rot applied.
         test_df = pd.DataFrame(parts, columns = standard_variable_names) # this still has trasl and rot applied.
         test_df["weight"] = ws
         auto_metrics = automatic_metrics(df=test_df, trasl=None, rot=None) # trasl and rot are already applied to test_df, so we don't need to apply them again here.
@@ -1202,9 +1265,21 @@ def fit(mcpl_file_path, xml_file_path,
     else:
         # User provided geometry
         pass
+
     # Ensure trasl and rot are the same.
     geometry.trasl = trasl # hopefully plist and geom use the exact same type/format for trasl and rot ...
     geometry.rot = rot # ...
+
+    # Copy scaling if provided and reset importance:
+    if "scaling" in copy_dict:
+        scaling = copy_dict["scaling"]
+        importance = None
+        if verbose: print("importance was set to None because scaling from previous fit xml file is used.")
+
+    # Check that scaling and/or importance are correct length
+    geom_dim = geometry.dim
+    if (scaling is not None and len(scaling) != geom_dim) or (importance is not None and len(importance) != geom_dim):
+        raise ValueError("Scaling and/or importance have to be None or 1D arrays of length "+str(geom_dim))
 
     # Get more from the copy xml file:
     if "BW" in copy_dict:
@@ -1219,12 +1294,9 @@ def fit(mcpl_file_path, xml_file_path,
     # this constructs a TreeKDE at source.kde, using kernel and bw as inputs.
     # If bw is a str, TreeKDE is set up using bw value 1.0.
 
-    if "scaling" in copy_dict:
-        scaling = copy_dict["scaling"]
     fitting_parameters = {"N":N, "skip":skip,
      "scaling":scaling, "importance":importance,
      "bw_method":None} # using bw_method = None, so the bw optimization is skipped if source.bw_method is None too.
-
 
     bw_method_name = bw if isinstance(bw, str) else None
     grid_allowed = True if bw_method_name in {"auto", "mlcv"} else False

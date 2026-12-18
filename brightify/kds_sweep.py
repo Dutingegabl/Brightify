@@ -12,21 +12,20 @@ import json
 from numbers import Integral
 import os
 from pathlib import Path
+from queue import Queue
 import resource
 import sys
 import threading
 import time
-from queue import Queue
 import pandas as pd
 
 from brightify import data_augmentation
 from brightify import data_comparison
 
-
-
 _WEIGHT_COL = "weight"
 
 # ---------- BEGIN OF USER INPUT ------------------------------------------
+
 
 @dataclass
 class SweepConfig:
@@ -72,7 +71,7 @@ class SweepConfig:
 
     # Comparison parameters forwarded to data_comparison.evaluate_pivots_against_reference
     comparison_columns: list[str] = field(
-        default_factory=lambda: ["ekin", "x", "y", "z", "ux", "uy", "uz"]
+        default_factory=lambda: ["ekin", "x", "y", "z", "ux", "uy", "uz", "time"]
     )
     comparison_extra_columns: list[str] = field(default_factory=list)
     comparison_extra_combinations: list[tuple[str, ...]] = field(default_factory=list)
@@ -99,10 +98,12 @@ _TELEMETRY_FILE_LOCK = threading.Lock()
 _STDOUT_ORIG = sys.stdout
 _FD_REDIRECT_LOCK = threading.Lock()
 
+
 def _log(stage: str, message: str, worker: int | None = None) -> None:
     worker_prefix = f"[w{worker}]" if worker is not None else ""
     with _LOG_LOCK:
         print(f"[{stage}]{worker_prefix} {message}", file=_STDOUT_ORIG, flush=True)
+
 
 @contextmanager
 def _suppress_output(suppress: bool, redirect_c_stdout: bool = True):
@@ -159,6 +160,7 @@ def _suppress_output(suppress: bool, redirect_c_stdout: bool = True):
                     os.close(devnull_fd)
                 except OSError:
                     pass
+
 
 def _format_bytes(num_bytes: int | None) -> str:
     if num_bytes is None:
@@ -316,72 +318,21 @@ class _RssPoller(threading.Thread):
         self._stop_event.set()
         self.join(timeout=max(0.2, self.interval * 4))
         return self.peak_bytes()
-    
 
-@dataclass
-class SweepReport:
-    results_path: Path
-    timings_seconds: dict[str, float] = field(default_factory=dict)
-    task_timings_seconds: dict[str, float] = field(default_factory=dict)
-    step_telemetry: list[dict[str, object]] = field(default_factory=list)
-    peak_memory_bytes: int | None = None
-    peak_memory_by_stage_bytes: dict[str, int | None] = field(default_factory=dict)
 
-    def __post_init__(self) -> None:
-        self.results_path = Path(self.results_path)
-
-    def __fspath__(self) -> str:
-        return os.fspath(self.results_path)
-
-    def __str__(self) -> str:
-        return str(self.results_path)
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "results_path": str(self.results_path),
-            "timings_seconds": dict(self.timings_seconds),
-            "task_timings_seconds": dict(self.task_timings_seconds),
-            "peak_memory_bytes": self.peak_memory_bytes,
-            "peak_memory_human": _format_bytes(self.peak_memory_bytes),
-            "peak_memory_by_stage_bytes": dict(self.peak_memory_by_stage_bytes),
-            "peak_memory_by_stage_human": {
-                stage: _format_bytes(mem)
-                for stage, mem in self.peak_memory_by_stage_bytes.items()
-            },
-        }
-
-    def to_json(self, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent)
-
-    def summary_df(self) -> pd.DataFrame:
-        stages = list(
-            dict.fromkeys(
-                [*self.timings_seconds.keys(), *self.peak_memory_by_stage_bytes.keys()]
-            )
-        )
-        rows = []
-        for stage in stages:
-            mem = self.peak_memory_by_stage_bytes.get(stage)
-            rows.append(
-                {
-                    "stage": stage,
-                    "duration_seconds": self.timings_seconds.get(stage),
-                    "peak_memory_bytes": mem,
-                    "peak_memory_human": _format_bytes(mem),
-                }
-            )
-        return pd.DataFrame(rows)
-
-    def steps_df(self) -> pd.DataFrame:
-        return pd.DataFrame(self.step_telemetry)
-
-def _append_telemetry_record(telemetry_path: Path | None, record: dict[str, object]) -> None:
+def _write_telemetry_record(
+    telemetry_path: Path | None,
+    record: dict[str, object],
+    *,
+    truncate: bool = False,
+) -> None:
     if telemetry_path is None:
         return
     telemetry_path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record) + "\n"
+    mode = "w" if truncate else "a"
     with _TELEMETRY_FILE_LOCK:
-        with open(telemetry_path, "a", encoding="utf-8") as handle:
+        with open(telemetry_path, mode, encoding="utf-8") as handle:
             handle.write(line)
             handle.flush()
 
@@ -394,12 +345,32 @@ class _TelemetryTracker:
     ) -> None:
         self.poll_interval = poll_interval
         self.telemetry_path = Path(telemetry_path) if telemetry_path is not None else None
-        self.timings_seconds: dict[str, float] = {}
-        self.task_timings_seconds: dict[str, float] = {}
         self.peak_memory_by_stage_bytes: dict[str, int | None] = {}
         self._overall_peak_bytes: int | None = _os_peak_rss_bytes() or _current_rss_bytes()
-        self.step_telemetry: list[dict[str, object]] = []
+        if self.telemetry_path is not None:
+            self.telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+            with _TELEMETRY_FILE_LOCK:
+                with open(self.telemetry_path, "w", encoding="utf-8"):
+                    pass
 
+    def _merge_peak_locked(self, stage: str, sample: int | None) -> tuple[int | None, int | None]:
+        os_peak = _os_peak_rss_bytes()
+        stage_candidates = [v for v in (sample, os_peak) if v is not None]
+        stage_peak = max(stage_candidates) if stage_candidates else None
+
+        overall_candidates = [
+            v for v in (self._overall_peak_bytes, stage_peak, os_peak) if v is not None
+        ]
+        if overall_candidates:
+            self._overall_peak_bytes = max(overall_candidates)
+
+        prev_stage = self.peak_memory_by_stage_bytes.get(stage)
+        if stage_peak is not None and (prev_stage is None or stage_peak > prev_stage):
+            self.peak_memory_by_stage_bytes[stage] = stage_peak
+        elif stage not in self.peak_memory_by_stage_bytes:
+            self.peak_memory_by_stage_bytes[stage] = prev_stage
+
+        return self.peak_memory_by_stage_bytes.get(stage), self._overall_peak_bytes
 
     def record_step(
         self,
@@ -408,14 +379,13 @@ class _TelemetryTracker:
         elapsed_seconds: float,
         worker: int | None = None,
         status: str = "ok",
-    ) -> dict[str, object]:
+    ) -> None:
         curr_rss = _tree_rss_bytes()
         with _METRICS_LOCK:
-            self.task_timings_seconds[step] = elapsed_seconds
-            self._record_peak(stage, curr_rss)
-            overall_peak = self._overall_peak_bytes
+            _, overall_peak = self._merge_peak_locked(stage, curr_rss)
             record: dict[str, object] = {
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "record_type": "step",
                 "stage": stage,
                 "step": step,
                 "status": status,
@@ -426,82 +396,38 @@ class _TelemetryTracker:
                 "overall_peak_memory_bytes": overall_peak,
                 "overall_peak_memory_human": _format_bytes(overall_peak),
             }
-            self.step_telemetry.append(record)
-
-        _append_telemetry_record(self.telemetry_path, record)
+        _write_telemetry_record(self.telemetry_path, record)
         _log(
             "telemetry",
             f"Step {step} ({status}) in {elapsed_seconds:.3f}s; RSS={_format_bytes(curr_rss)}.",
             worker=worker,
         )
-        return record
-
-
-    def _record_peak(self, stage: str, polled_peak: int | None) -> int | None:
-        os_peak = _os_peak_rss_bytes()
-        curr_rss = _tree_rss_bytes()
-        stage_candidates = [v for v in (polled_peak, curr_rss, os_peak) if v is not None]
-        stage_peak = max(stage_candidates) if stage_candidates else None
-
-        with _METRICS_LOCK:
-            overall_candidates = [
-                v
-                for v in (self._overall_peak_bytes, os_peak, curr_rss, polled_peak)
-                if v is not None
-            ]
-            if overall_candidates:
-                self._overall_peak_bytes = max(overall_candidates)
-
-            prev_stage = self.peak_memory_by_stage_bytes.get(stage)
-            if stage_peak is not None and (prev_stage is None or stage_peak > prev_stage):
-                self.peak_memory_by_stage_bytes[stage] = stage_peak
-            elif stage not in self.peak_memory_by_stage_bytes:
-                self.peak_memory_by_stage_bytes[stage] = prev_stage
-
-            return stage_peak
-
-
-    def record_task(self, name: str, elapsed_seconds: float) -> None:
-        curr_rss = _tree_rss_bytes()
-        with _METRICS_LOCK:
-            self.task_timings_seconds[name] = elapsed_seconds
-            self._record_peak("fits", curr_rss)
-
-
-    def peak_memory_bytes(self) -> int | None:
-        candidates = [
-            value
-            for value in (
-                self._overall_peak_bytes,
-                _os_peak_rss_bytes(),
-                _tree_rss_bytes(),
-            )
-            if value is not None
-        ]
-        with _METRICS_LOCK:
-            self._overall_peak_bytes = max(candidates) if candidates else None
-            return self._overall_peak_bytes
-
 
     def write_summary_line(
         self,
         stage: str,
         duration_seconds: float,
         stage_peak_bytes: int | None,
+        overall_peak_bytes: int | None = None,
     ) -> None:
-        overall_peak = self.peak_memory_bytes()
-        _append_telemetry_record(
-            self.telemetry_path,
-            {
+        with _METRICS_LOCK:
+            if overall_peak_bytes is not None:
+                if self._overall_peak_bytes is None or overall_peak_bytes > self._overall_peak_bytes:
+                    self._overall_peak_bytes = overall_peak_bytes
+            effective_stage_peak, effective_overall_peak = self._merge_peak_locked(
+                stage, stage_peak_bytes
+            )
+            record: dict[str, object] = {
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "record_type": "summary",
                 "stage": stage,
                 "duration_seconds": duration_seconds,
-                "peak_memory_bytes": stage_peak_bytes,
-                "peak_memory_human": _format_bytes(stage_peak_bytes),
-                "overall_peak_memory_bytes": overall_peak,
-                "overall_peak_memory_human": _format_bytes(overall_peak),
-            },
-        )
+                "peak_memory_bytes": effective_stage_peak,
+                "peak_memory_human": _format_bytes(effective_stage_peak),
+                "overall_peak_memory_bytes": effective_overall_peak,
+                "overall_peak_memory_human": _format_bytes(effective_overall_peak),
+            }
+        _write_telemetry_record(self.telemetry_path, record)
 
     @contextmanager
     def stage(self, name: str):
@@ -513,15 +439,19 @@ class _TelemetryTracker:
         finally:
             elapsed = time.perf_counter() - start
             polled_peak = poller.stop()
-            stage_peak = self._record_peak(name, polled_peak)
             with _METRICS_LOCK:
-                self.timings_seconds[name] = self.timings_seconds.get(name, 0.0) + elapsed
-            self.write_summary_line(name, elapsed, stage_peak)
+                stage_peak, overall_peak = self._merge_peak_locked(name, polled_peak)
+            self.write_summary_line(
+                name,
+                elapsed,
+                stage_peak,
+                overall_peak_bytes=overall_peak,
+            )
             _log(
                 "telemetry",
                 f"Stage {name!r} finished in {elapsed:.3f}s; "
                 f"peak RSS={_format_bytes(stage_peak)} "
-                f"(overall peak={_format_bytes(self._overall_peak_bytes)}).",
+                f"(overall peak={_format_bytes(overall_peak)}).",
             )
 
 
@@ -599,19 +529,23 @@ def _load_filtered_input_df(
     telemetry: _TelemetryTracker | None = None,
     chunk_size: int | None = None,
 ) -> pd.DataFrame:
-    # Validate and compute projected columns upfront so empty filter results still validate formulas.
     target_cols = _required_comparison_columns(
         comparison_combinations, set(data_augmentation.ALL_MCPL_COLS_ORDERED)
     )
     filtered_chunks: list[pd.DataFrame] = []
     retained_count = 0
     range_filters = _input_filters(cfg)
+    effective_chunk_size = (
+        chunk_size
+        if chunk_size is not None
+        else getattr(cfg, "input_chunk_size", 100_000)
+    )
 
     read_start = time.perf_counter()
     for chunk in data_augmentation.iter_df_chunks_from_mcpl(
         input_path,
         n=cfg.input_particle_cap if cfg.input_particle_cap is not None else -1,
-        chunk_size=chunk_size if chunk_size is not None else cfg.input_chunk_size,
+        chunk_size=effective_chunk_size,
         columns=target_cols,
         particle_type=cfg.input_particle_type,
         range_filters=range_filters,
@@ -939,7 +873,7 @@ def run_sweep(
     comparison_verbose: bool = True,
     memory_poll_interval: float = 0.05,
     input_chunk_size: int = 100_000,
-) -> SweepReport:
+) -> str:
     normalized_overrides = _validate_config(
         cfg,
         output_directory=output_directory,
@@ -948,6 +882,8 @@ def run_sweep(
         memory_poll_interval=memory_poll_interval,
     )
     total_start = time.perf_counter()
+    total_poller = _RssPoller(interval=memory_poll_interval)
+    total_poller.start()
 
     comparison_combinations = _comparison_combinations(cfg, verbose=comparison_verbose)
     input_path = Path(cfg.input_mcpl_path)  # type: ignore[arg-type]
@@ -967,6 +903,7 @@ def run_sweep(
             input_path,
             cfg,
             comparison_combinations,
+            telemetry=telemetry,
             chunk_size=input_chunk_size,
         )
         if input_df.empty:
@@ -1196,26 +1133,20 @@ def run_sweep(
         else:
             _log("comparison", "WARNING: No resampled pivot files available.")
 
-    telemetry.timings_seconds["total"] = time.perf_counter() - total_start
-    peak_bytes = telemetry.peak_memory_bytes()
+    total_elapsed = time.perf_counter() - total_start
+    total_polled_peak = total_poller.stop()
     with _METRICS_LOCK:
-        telemetry.peak_memory_by_stage_bytes["total"] = peak_bytes
-    telemetry.write_summary_line("total", telemetry.timings_seconds["total"], peak_bytes)
+        total_peak, overall_peak = telemetry._merge_peak_locked("total", total_polled_peak)
+    telemetry.write_summary_line(
+        "total",
+        total_elapsed,
+        total_peak,
+        overall_peak_bytes=overall_peak,
+    )
     _log(
         "telemetry",
-        f"Total time={telemetry.timings_seconds['total']:.3f}s; "
-        f"peak RSS={_format_bytes(peak_bytes)}.",
+        f"Total time={total_elapsed:.3f}s; "
+        f"peak RSS={_format_bytes(total_peak)} "
+        f"(overall peak={_format_bytes(overall_peak)}).",
     )
-    return SweepReport(
-        results_path,
-        timings_seconds=telemetry.timings_seconds,
-        task_timings_seconds=telemetry.task_timings_seconds,
-        step_telemetry=telemetry.step_telemetry,
-        peak_memory_bytes=peak_bytes,
-        peak_memory_by_stage_bytes=telemetry.peak_memory_by_stage_bytes,
-    )
-
-
-
-
-
+    return str(out_dir)
