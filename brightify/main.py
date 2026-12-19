@@ -4,12 +4,13 @@
 #%%
 import pandas as pd
 import numpy as np
-from os import path
 import pickle as pkl
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 import mcpl
 from brightify import fast_computation as fc
+import gc
+import numpy as np
 
 #%% Define particle types with their corresponding PDG codes
 PARTICLE = {
@@ -148,7 +149,7 @@ class BrightifyModel:
                 'e': p.ekin,  # Kinetic energy
                 'Wt': p.weight  # Weight of the particle
             }))
-            data = pd.concat(datas, ignore_index=True)
+        data = pd.concat(datas, ignore_index=True)
         return data
 
     # @staticmethod
@@ -1138,3 +1139,126 @@ class Flat(BrightifyModel):
         self.relative_error = self.r_err
                         
         return self.brightness, self.relative_error     
+
+
+class LowMemFlat(Flat):
+    @staticmethod
+    def _sum_and_mean_wt_sq(series, chunk_size=2_000_000):
+        total = 0.0
+        count = 0
+        arr = series.to_numpy(dtype=np.float64, copy=False)
+        for start in range(0, arr.shape[0], chunk_size):
+            chunk = arr[start:start + chunk_size]
+            sq = chunk * chunk
+            total += float(fc.sum_f(sq))
+            count += chunk.shape[0]
+        mean = total / count if count else np.nan
+        return total, mean
+
+    def calculate_adaptive_low_mem(self, bins_cart=35, threshold_frac=0.98,
+                                   keep_hist=False, chunk_size=2_000_000):
+        data_filt = self.data_filter
+        self.dir_window = 1 - self.dir_size / (2 * np.pi)
+        self.prepare_vectors()
+        self.calculation_method = "adaptive"
+
+        Wt_sq_sum, Am = self._sum_and_mean_wt_sq(self.data["Wt"], chunk_size=chunk_size)
+
+        shape1D = self.vectors.shape[0]
+        shape2D = self.vectors.shape
+
+        self.total_neutrons = np.full(shape1D, np.nan, dtype=np.float64)
+        self.total_weights = np.full(shape1D, np.nan, dtype=np.float64)
+        self.window_weights = np.full(shape1D, np.nan, dtype=np.float64)
+        self.total_mean = np.full(shape1D, np.nan, dtype=np.float64)
+        self.relative_error = np.full(shape1D, np.nan, dtype=np.float64)
+        self.sigma = np.full(shape1D, np.nan, dtype=np.float64)
+        self.mean_directions = np.full(shape2D, np.nan, dtype=np.float64)
+        self.mean_directions_spher = np.full(shape2D, np.nan, dtype=np.float64)
+        self.mean_directions_window = np.full(shape2D, np.nan, dtype=np.float64)
+        self.adaptive_dir = np.full(shape2D, np.nan, dtype=np.float64)
+        self.adaptive_dir_spher = np.full(shape2D, np.nan, dtype=np.float64)
+
+        self.hist = [None] * shape1D if keep_hist else None
+        self.hist_edges = [None] * shape1D if keep_hist else None
+
+        vel_cols = ["Vx", "Vy", "Vz"]
+        edges_1d = np.linspace(-1.0, 1.0, bins_cart + 1)
+        centers_1d = 0.5 * (edges_1d[:-1] + edges_1d[1:])
+        gx, gy, gz = np.meshgrid(centers_1d, centers_1d, centers_1d, indexing="ij")
+        voxel_centers = np.column_stack((gx.ravel(), gy.ravel(), gz.ravel()))
+        voxel_norms = np.linalg.norm(voxel_centers, axis=1, keepdims=True)
+        voxel_dirs = np.divide(
+            voxel_centers, voxel_norms,
+            out=np.zeros_like(voxel_centers), where=voxel_norms > 0
+        )
+
+        for i, vec in enumerate(self.vectors):
+            mask = (
+                (data_filt["x"].to_numpy(copy=False) >= vec[0] - self.pos_size_x / 2) &
+                (data_filt["x"].to_numpy(copy=False) <  vec[0] + self.pos_size_x / 2) &
+                (data_filt["y"].to_numpy(copy=False) >= vec[1] - self.pos_size_y / 2) &
+                (data_filt["y"].to_numpy(copy=False) <  vec[1] + self.pos_size_y / 2)
+            )
+            if not np.any(mask):
+                continue
+
+            slice_vel = data_filt.loc[mask, vel_cols]
+            slice_wt = data_filt.loc[mask, "Wt"]
+
+            self.total_neutrons[i] = mask.sum()
+            self.total_weights[i] = fc.sum_f(slice_wt)
+            self.total_mean[i] = float(np.mean(slice_wt))
+
+            mean_dir = fc.direction_f(fc.mean_f(slice_vel, slice_wt))
+            self.mean_directions[i] = mean_dir
+            self.mean_directions_spher[i] = fc.cart2spher(*mean_dir)
+
+            hist, edges = np.histogramdd(
+                slice_vel.to_numpy(dtype=np.float64, copy=False),
+                bins=[bins_cart] * 3,
+                range=[[-1, 1], [-1, 1], [-1, 1]],
+                weights=slice_wt.to_numpy(dtype=np.float64, copy=False),
+            )
+            if keep_hist:
+                self.hist[i] = hist.astype(np.float32, copy=False)
+                self.hist_edges[i] = edges
+
+            hist_max = hist.max()
+            maxima_mask = (hist >= threshold_frac * hist_max).ravel()
+            if np.any(maxima_mask):
+                adapt_vec = np.mean(voxel_dirs[maxima_mask], axis=0)
+                norm = np.linalg.norm(adapt_vec)
+                adapt_vec = adapt_vec / norm if norm > 0 else np.array([np.nan, np.nan, np.nan])
+            else:
+                adapt_vec = np.array([np.nan, np.nan, np.nan])
+
+            self.adaptive_dir[i] = adapt_vec
+            self.adaptive_dir_spher[i] = fc.cart2spher(*adapt_vec)
+
+            cos_vals = fc.cos_f(slice_vel, adapt_vec)
+            filt_mask = cos_vals >= self.dir_window
+            wt_filt = slice_wt.iloc[filt_mask] if hasattr(slice_wt, "iloc") else slice_wt[filt_mask]
+            self.window_weights[i] = fc.sum_f(wt_filt)
+
+            wt_sq_slice = float(fc.sum_f(np.square(np.asarray(wt_filt, dtype=np.float64))))
+            win_w = self.window_weights[i]
+            if win_w <= 1:
+                self.sigma[i] = 0.0
+            else:
+                self.sigma[i] = np.sqrt(
+                    np.abs(wt_sq_slice / Wt_sq_sum - Am * win_w) / (win_w - 1)
+                )
+            self.relative_error[i] = self.r_err[i]
+            self.mean_directions_window[i] = mean_dir * win_w
+
+        del data_filt
+        gc.collect()
+
+    def save(self, outputFile=None, method="adaptive"):
+        # Drop huge histogram arrays unless explicitly present and requested
+        if getattr(self, "hist", None) is None:
+            self.__dict__.pop("hist", None)
+        if getattr(self, "hist_edges", None) is None:
+            self.__dict__.pop("hist_edges", None)
+        return super().save(outputFile=outputFile, method=method)
