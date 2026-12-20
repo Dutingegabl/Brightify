@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 import mcpl
 from brightify import fast_computation as fc
 import gc
-import numpy as np
+import time
 
 #%% Define particle types with their corresponding PDG codes
 PARTICLE = {
@@ -1164,8 +1164,9 @@ class LowMemFlat(Flat):
     def _sum_and_mean_wt_sq(series, chunk_size=2_000_000):
         total = 0.0
         count = 0
-        arr = series.to_numpy(dtype=np.float64, copy=False)
-        for start in range(0, arr.shape[0], chunk_size):
+        arr = np.ascontiguousarray(series.to_numpy(dtype=np.float64, copy=False))
+        n = arr.shape[0]
+        for start in range(0, n, chunk_size):
             chunk = arr[start:start + chunk_size]
             sq = chunk * chunk
             total += float(fc.sum_f(sq))
@@ -1173,14 +1174,40 @@ class LowMemFlat(Flat):
         mean = total / count if count else np.nan
         return total, mean
 
+    def calculate(self, method="adaptive", bins_cart=35, threshold_frac=0.98,
+                  keep_hist=False, chunk_size=2_000_000, log_every=500):
+        if method == "adaptive":
+            return self.calculate_adaptive_low_mem(
+                bins_cart=bins_cart,
+                threshold_frac=threshold_frac,
+                keep_hist=keep_hist,
+                chunk_size=chunk_size,
+                log_every=log_every,
+            )
+        return super().calculate(
+            method=method,
+            bins_cart=bins_cart,
+            threshold_frac=threshold_frac,
+        )
+
     def calculate_adaptive_low_mem(self, bins_cart=35, threshold_frac=0.98,
-                                   keep_hist=False, chunk_size=2_000_000):
+                                   keep_hist=False, chunk_size=2_000_000,
+                                   log_every=500):
+        t0 = time.perf_counter()
         data_filt = self.data_filter
         self.dir_window = 1 - self.dir_size / (2 * np.pi)
         self.prepare_vectors()
         self.calculation_method = "adaptive"
 
-        Wt_sq_sum, Am = self._sum_and_mean_wt_sq(self.data["Wt"], chunk_size=chunk_size)
+        # Match the variance normalization population to data_filt
+        wt_series = data_filt["Wt"]
+        Wt_sq_sum, Am = self._sum_and_mean_wt_sq(wt_series, chunk_size=chunk_size)
+
+        # Pre-extract columns once so the per-vector loop avoids pandas indexing
+        x_arr = np.ascontiguousarray(data_filt["x"].to_numpy(dtype=np.float64, copy=False))
+        y_arr = np.ascontiguousarray(data_filt["y"].to_numpy(dtype=np.float64, copy=False))
+        wt_arr = np.ascontiguousarray(wt_series.to_numpy(dtype=np.float64, copy=False))
+        vel_arr = np.ascontiguousarray(data_filt[vel].to_numpy(dtype=np.float64, copy=False))
 
         shape1D = self.vectors.shape[0]
         shape2D = self.vectors.shape
@@ -1200,43 +1227,61 @@ class LowMemFlat(Flat):
         self.hist = [None] * shape1D if keep_hist else None
         self.hist_edges = [None] * shape1D if keep_hist else None
 
-        vel_cols = ["Vx", "Vy", "Vz"]
         edges_1d = np.linspace(-1.0, 1.0, bins_cart + 1)
         centers_1d = 0.5 * (edges_1d[:-1] + edges_1d[1:])
         gx, gy, gz = np.meshgrid(centers_1d, centers_1d, centers_1d, indexing="ij")
         voxel_centers = np.column_stack((gx.ravel(), gy.ravel(), gz.ravel()))
         voxel_norms = np.linalg.norm(voxel_centers, axis=1, keepdims=True)
         voxel_dirs = np.divide(
-            voxel_centers, voxel_norms,
-            out=np.zeros_like(voxel_centers), where=voxel_norms > 0
+            voxel_centers,
+            voxel_norms,
+            out=np.zeros_like(voxel_centers),
+            where=voxel_norms > 0,
+        )
+
+        half_x = 0.5 * self.pos_size_x
+        half_y = 0.5 * self.pos_size_y
+        nan_vec = np.array([np.nan, np.nan, np.nan], dtype=np.float64)
+
+        print(
+            f"[LowMemFlat] Starting adaptive calc: {shape1D} vectors, "
+            f"{x_arr.shape[0]} filtered particles",
+            flush=True,
         )
 
         for i, vec in enumerate(self.vectors):
+            if log_every and i > 0 and i % log_every == 0:
+                elapsed = time.perf_counter() - t0
+                rate = i / elapsed if elapsed > 0 else 0.0
+                print(
+                    f"[LowMemFlat] {i}/{shape1D} ({elapsed:.1f}s, {rate:.1f} vec/s)",
+                    flush=True,
+                )
+
             mask = (
-                (data_filt["x"].to_numpy(copy=False) >= vec[0] - self.pos_size_x / 2) &
-                (data_filt["x"].to_numpy(copy=False) <  vec[0] + self.pos_size_x / 2) &
-                (data_filt["y"].to_numpy(copy=False) >= vec[1] - self.pos_size_y / 2) &
-                (data_filt["y"].to_numpy(copy=False) <  vec[1] + self.pos_size_y / 2)
+                (x_arr >= vec[0] - half_x) & (x_arr < vec[0] + half_x) &
+                (y_arr >= vec[1] - half_y) & (y_arr < vec[1] + half_y)
             )
-            if not np.any(mask):
+            n_slice = int(np.count_nonzero(mask))
+            if n_slice == 0:
                 continue
 
-            slice_vel = data_filt.loc[mask, vel_cols]
-            slice_wt = data_filt.loc[mask, "Wt"]
+            slice_vel = vel_arr[mask]
+            slice_wt = wt_arr[mask]
 
-            self.total_neutrons[i] = mask.sum()
-            self.total_weights[i] = fc.sum_f(slice_wt)
+            self.total_neutrons[i] = n_slice
+            self.total_weights[i] = float(fc.sum_f(slice_wt))
             self.total_mean[i] = float(np.mean(slice_wt))
 
-            mean_dir = fc.direction_f(fc.mean_f(slice_vel, slice_wt))
+            mean_dir = np.asarray(fc.direction_f(fc.mean_f(slice_vel, slice_wt)), dtype=np.float64)
             self.mean_directions[i] = mean_dir
             self.mean_directions_spher[i] = fc.cart2spher(*mean_dir)
 
             hist, edges = np.histogramdd(
-                slice_vel.to_numpy(dtype=np.float64, copy=False),
+                slice_vel,
                 bins=[bins_cart] * 3,
                 range=[[-1, 1], [-1, 1], [-1, 1]],
-                weights=slice_wt.to_numpy(dtype=np.float64, copy=False),
+                weights=slice_wt,
             )
             if keep_hist:
                 self.hist[i] = hist.astype(np.float32, copy=False)
@@ -1247,34 +1292,40 @@ class LowMemFlat(Flat):
             if np.any(maxima_mask):
                 adapt_vec = np.mean(voxel_dirs[maxima_mask], axis=0)
                 norm = np.linalg.norm(adapt_vec)
-                adapt_vec = adapt_vec / norm if norm > 0 else np.array([np.nan, np.nan, np.nan])
+                adapt_vec = adapt_vec / norm if norm > 0 else nan_vec
             else:
-                adapt_vec = np.array([np.nan, np.nan, np.nan])
+                adapt_vec = nan_vec
 
             self.adaptive_dir[i] = adapt_vec
             self.adaptive_dir_spher[i] = fc.cart2spher(*adapt_vec)
 
-            cos_vals = fc.cos_f(slice_vel, adapt_vec)
-            filt_mask = cos_vals >= self.dir_window
-            wt_filt = slice_wt.iloc[filt_mask] if hasattr(slice_wt, "iloc") else slice_wt[filt_mask]
-            self.window_weights[i] = fc.sum_f(wt_filt)
+            cos_vals = np.asarray(fc.cos_f(slice_vel, adapt_vec))
+            filt_mask = np.asarray(cos_vals >= self.dir_window, dtype=bool)
+            wt_filt = slice_wt[filt_mask]
+            win_w = float(fc.sum_f(wt_filt)) if wt_filt.size else 0.0
+            self.window_weights[i] = win_w
 
-            wt_sq_slice = float(fc.sum_f(np.square(np.asarray(wt_filt, dtype=np.float64))))
-            win_w = self.window_weights[i]
-            if win_w <= 1:
+            if win_w <= 1.0 or Wt_sq_sum <= 0.0 or not np.isfinite(Wt_sq_sum):
                 self.sigma[i] = 0.0
             else:
+                wt_sq_slice = float(fc.sum_f(wt_filt * wt_filt))
                 self.sigma[i] = np.sqrt(
-                    np.abs(wt_sq_slice / Wt_sq_sum - Am * win_w) / (win_w - 1)
+                    np.abs(wt_sq_slice / Wt_sq_sum - Am * win_w) / (win_w - 1.0)
                 )
-            self.relative_error[i] = self.r_err[i]
+
+            if win_w > 0.0 and np.isfinite(self.sigma[i]):
+                self.relative_error[i] = self.sigma[i] / np.sqrt(win_w)
+
             self.mean_directions_window[i] = mean_dir * win_w
 
-        del data_filt
+        del x_arr, y_arr, wt_arr, vel_arr, data_filt
         gc.collect()
+        print(
+            f"[LowMemFlat] Finished {shape1D} vectors in {time.perf_counter() - t0:.1f}s",
+            flush=True,
+        )
 
     def save(self, outputFile=None, method="adaptive"):
-        # Drop huge histogram arrays unless explicitly present and requested
         if getattr(self, "hist", None) is None:
             self.__dict__.pop("hist", None)
         if getattr(self, "hist_edges", None) is None:
