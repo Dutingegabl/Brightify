@@ -517,7 +517,7 @@ class BrightifyModel:
 class Spherical(BrightifyModel):
     def __init__(self, inputFile=None, outputFile=None, primary_protons=None, 
                  pCurrent=None, pos_size=None, dir_size=None, radius=None,
-                 spiral_points=None):
+                 spiral_points=None, input_cap=None):
         """
         Initialize the Spherical model, which is a subclass of BrightifyModel.
         
@@ -539,6 +539,8 @@ class Spherical(BrightifyModel):
             radius of the spherical shell of the dump source defined by user.
         spiral_points : int
             number of points for spiral scan.
+        input_cap : int
+            Particle amount limitation.
 
         Returns
         -------
@@ -562,7 +564,8 @@ class Spherical(BrightifyModel):
         super().__init__(inputFile=inputFile, outputFile=outputFile,
                          primary_protons=primary_protons, pCurrent=pCurrent, 
                          pos_size=pos_size,
-                         dir_size=dir_size)
+                         dir_size=dir_size,
+                         input_cap=input_cap)
         
         # --- 3. Final check that we now have all that we need (no need to check parent attributes) ---
         for attr in ["radius", "spiral_points", "spiral"]:
@@ -701,7 +704,7 @@ class Spherical(BrightifyModel):
     
 class Flat(BrightifyModel):
     def __init__(self, inputFile=None, outputFile=None, primary_protons=None, 
-                 pCurrent=None, pos_size_x=None, pos_size_y=None, dir_size=None):
+                 pCurrent=None, pos_size_x=None, pos_size_y=None, dir_size=None, input_cap=None):
         """
         Initialize the Flat model, subclass of BrightifyModel.
         
@@ -722,6 +725,8 @@ class Flat(BrightifyModel):
             Vertical size of the position window.
         dir_size: float
             Size of the direction window in steradians.
+        input_cap: int
+            Particle amount limitation.
 
         Returns
         -------
@@ -742,7 +747,8 @@ class Flat(BrightifyModel):
         super().__init__(inputFile=inputFile, outputFile=outputFile,
                          primary_protons=primary_protons, pCurrent=pCurrent, 
                          pos_size=pos_size,
-                         dir_size=dir_size)
+                         dir_size=dir_size,
+                         input_cap=input_cap)
 
         # --- 3. Final check that we now have all that we need (no need to check parent attributes) ---
         for attr in ["pos_size_x", "pos_size_y", "pos_size"]:
