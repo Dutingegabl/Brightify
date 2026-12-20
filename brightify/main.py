@@ -34,7 +34,7 @@ vel_m = ['Vxm', 'Vym', 'Vzm']  # Mean velocity components
 #%%
 class BrightifyModel:
     def __init__(self, inputFile=None, outputFile=None, primary_protons=None,
-                 pCurrent=None, pos_size=None, dir_size=None):
+                 pCurrent=None, pos_size=None, dir_size=None, input_cap=None):
         """
         Initializes the BrightifyModel class.
         
@@ -53,6 +53,8 @@ class BrightifyModel:
             Spatial size (area) of the position window.
         dir_size: float
             Size of the direction window in steradians.
+        input_cap: int
+            Amount of particles the input data shall be limited to (before any filtering).
 
         Returns
         -------
@@ -66,6 +68,7 @@ class BrightifyModel:
         self.pCurrent = float(pCurrent) if pCurrent is not None else None
         self.pos_size = float(pos_size) if pos_size is not None else None
         self.dir_size = float(dir_size) if dir_size is not None else None
+        self.input_cap = int(input_cap) if input_cap is not None else None
 
         # --- 2. Check correctness (unless None) and calculate additional attributes ---
         if self.inputFile is None and self.outputFile is None: # Ensure that either inputFile or outputFile exists
@@ -78,10 +81,12 @@ class BrightifyModel:
             raise ValueError("pos_size incorrect")
         if self.dir_size is not None and self.dir_size <= 0:
             raise ValueError("dir_size incorrect")
+        if self.input_cap is not None and self.input_cap <= 0:
+            raise ValueError("input_cap incorrect")
         
         # If an input file is provided, load the particle data from the file
         if self.inputFile is not None:
-            self.data = self.read_mcpl_data(self.inputFile)
+            self.data = self.read_mcpl_data(self.inputFile, input_cap=self.input_cap)
         
         # If an output file is provided, load previously saved attributes unless already initialized with a different value (except None)
         if self.outputFile is not None:
@@ -131,11 +136,12 @@ class BrightifyModel:
                 raise ValueError("The model is missing a critical attribute: "+attr)
 
     @staticmethod
-    def read_mcpl_data(inputFile):
+    def read_mcpl_data(inputFile, input_cap=None):
         # Read the MCPL file (format used for Brightify input files)
-        myfile=mcpl.MCPLFile(inputFile,blocklength=1e13)
+        myfile=mcpl.MCPLFile(inputFile, blocklength=1_000_000)
         # Loop through each particle block in the MCPL file and store data
         # in a pandas DataFrame
+        total_amount = 0
         datas = []
         for p in myfile.particle_blocks:
             datas.append(pd.DataFrame({
@@ -149,7 +155,11 @@ class BrightifyModel:
                 'e': p.ekin,  # Kinetic energy
                 'Wt': p.weight  # Weight of the particle
             }))
-        data = pd.concat(datas, ignore_index=True)
+            total_amount += len(datas[-1])
+            if input_cap is not None:
+                if total_amount >= input_cap:
+                    break
+        data = pd.concat(datas, ignore_index=True).iloc[:input_cap]
         return data
 
     # @staticmethod
@@ -655,6 +665,7 @@ class Spherical(BrightifyModel):
         """
         # Specify the keys of the attributes to save
         keys = ('inputFile', 'primary_protons', 'pCurrent', 'pos_size', 'dir_size',
+                'input_cap',
                 'particle', 'energy', 'radius', 'spiral_points', 'spiral',
                 'pos_window', 'dir_window', 'total_neutrons', 'total_weights',
                 'window_weights', 'total_mean', 'relative_error', 'mean_directions',
@@ -832,6 +843,7 @@ class Flat(BrightifyModel):
         """
         common_keys = (
             'inputFile', 'primary_protons', 'pCurrent', 'pos_size', 'dir_size',
+            'input_cap',
             'particle', 'energy', 'dir_window', 'x_min', 'x_max', 'y_min',
             'y_max', 'x_range', 'y_range',
             'x_mesh', 'y_mesh', 'z_mesh', 'total_neutrons', 'total_weights',
