@@ -13,6 +13,7 @@ from matplotlib.figure import Figure
 import pandas as pd
 
 ValueColumn = Literal["raw", "norm01"]
+ComparisonSource = str | Path | pd.DataFrame
 _VALID_VALUE_COLUMNS: tuple[str, ...] = ("raw", "norm01")
 _RESERVED_NON_DIM_COLUMNS: frozenset[str] = frozenset({"raw", "norm01"})
 
@@ -71,6 +72,18 @@ def _format_context_subtitle(
     return " | ".join(parts)
 
 
+def _validate_comparison_dataframe(results: pd.DataFrame) -> pd.DataFrame:
+    if not isinstance(results, pd.DataFrame):
+        raise TypeError(f"Expected a pandas DataFrame, got {type(results).__name__}.")
+    missing = _RESERVED_NON_DIM_COLUMNS.difference(results.columns)
+    if missing:
+        raise ValueError(
+            f"Comparison data is missing required value column(s): "
+            f"{sorted(missing)!r}. Expected both 'raw' and 'norm01'."
+        )
+    return results.copy()
+
+
 def load_comparison_csv(csv_path: str | Path) -> pd.DataFrame:
     """Load a sweep results CSV and validate presence of ``raw`` and ``norm01`` columns."""
     path = Path(csv_path)
@@ -78,13 +91,18 @@ def load_comparison_csv(csv_path: str | Path) -> pd.DataFrame:
         raise FileNotFoundError(f"Comparison CSV does not exist: {path}")
 
     results = pd.read_csv(path)
-    missing = _RESERVED_NON_DIM_COLUMNS.difference(results.columns)
-    if missing:
-        raise ValueError(
-            f"Comparison CSV is missing required value column(s): "
-            f"{sorted(missing)!r}. Expected both 'raw' and 'norm01'."
-        )
-    return results
+    return _validate_comparison_dataframe(results)
+
+
+def load_comparison_source(source: ComparisonSource) -> pd.DataFrame:
+    """Load comparison results from a CSV path or validate an in-memory DataFrame."""
+    if isinstance(source, pd.DataFrame):
+        return _validate_comparison_dataframe(source)
+    if isinstance(source, (str, Path)):
+        return load_comparison_csv(source)
+    raise TypeError(
+        f"Expected a CSV path or pandas DataFrame for source, got {type(source).__name__}."
+    )
 
 
 def filter_comparison_results(
@@ -101,7 +119,7 @@ def filter_comparison_results(
         )
     if x_axis not in results.columns:
         raise ValueError(
-            f"Comparison CSV is missing required x_axis column {x_axis!r}. "
+            f"Comparison data is missing required x_axis column {x_axis!r}. "
             f"Available columns: {list(results.columns)!r}."
         )
 
@@ -222,7 +240,7 @@ def _plot_from_dataframe(
 
 
 def plot_comparison_results(
-    csv_path: str | Path,
+    source: ComparisonSource,
     *,
     value_column: ValueColumn = "norm01",
     x_axis: str = "subsample_size",
@@ -233,8 +251,8 @@ def plot_comparison_results(
     marker: str | None = None,
     title: str | None = None,
 ) -> tuple[Figure, Axes]:
-    """Plot ``raw`` or ``norm01`` comparison values from a sweep results CSV."""
-    results = load_comparison_csv(csv_path)
+    """Plot ``raw`` or ``norm01`` comparison values from a CSV path or DataFrame."""
+    results = load_comparison_source(source)
     selected = filter_comparison_results(results, x_axis=x_axis, filters=filters)
     dimension_columns = [
         col
@@ -255,14 +273,14 @@ def plot_comparison_results(
 
 
 def plot_raw_and_norm01(
-    csv_path: str | Path,
+    source: ComparisonSource,
     *,
     x_axis: str = "subsample_size",
     filters: Mapping[str, Any] | None = None,
     style: PlotStyle | None = None,
 ) -> tuple[Figure, tuple[Axes, Axes]]:
-    """Plot ``raw`` and ``norm01`` side-by-side in a two-panel figure."""
-    results = load_comparison_csv(csv_path)
+    """Plot ``raw`` and ``norm01`` side-by-side from a CSV path or DataFrame."""
+    results = load_comparison_source(source)
     selected = filter_comparison_results(results, x_axis=x_axis, filters=filters)
     dimension_columns = [
         col
