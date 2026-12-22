@@ -86,7 +86,7 @@ class BrightifyModel:
         
         # If an input file is provided, load the particle data from the file
         if self.inputFile is not None:
-            self.data = self.read_mcpl_data(self.inputFile, input_cap=self.input_cap)
+            self.reset_data()
         
         # If an output file is provided, load previously saved attributes unless already initialized with a different value (except None)
         if self.outputFile is not None:
@@ -99,32 +99,30 @@ class BrightifyModel:
                     print("The previously used inputFile was located at "+str(old_inputFile))
                 if self.inputFile is None and old_inputFile is not None:
                     print("The previous inputFile will be used now, because the entered inputFile parameter is None.")
-                    print(f"The previously used input particle cap was {getattr(self, "input_cap", None)} and will be reused.")
-                    self.data = self.read_mcpl_data(old_inputFile, input_cap=getattr(self, "input_cap", None))
-                    self.inputFile = old_inputFile
-                # find out if currently new parameters/attributes are different than saved parameters/attributes:
-                parameters_are_different = False
-                for k,v in self.__dict__.items(): # loop over all currently new parameters
-                    if v is None: continue # We do not mind parameters that are None being overwritten by previously used values, right?
-                    if k in dataDict and dataDict[k] != v: # if outputFile has the parameter but with a different value:
-                        parameters_are_different = True
-                        break
-                if not parameters_are_different:
-                    for k,v in dataDict.items():
+                    print(f"The previously used input particle cap was {dataDict.pop("input_cap", None)}.")
+                    print(f"The currently entered input particle cap is {self.input_cap} and will be used.")
+                    self.reset_data(new_inputFile=old_inputFile)
+
+                input_params = set(self.__dict__.keys())
+                loaded_params = []
+                for k,v in dataDict.items():
+                    if getattr(self, k, None) is None:
                         self.__dict__[k] = v
-                    print("Parameters/attributes from outputFile were loaded.")
-                    # handle the rotation restoring:
-                    if hasattr(self, "rotation"):
-                        print("A rotation was found in the loaded attributes")
-                        if hasattr(self, "data"):
-                            print("The rotation will be re-applied to the data now.")
-                            self.apply_rotation(matrix=self.rotation, replace=True)
-                        else:
-                            print("No data exists that the rotation can be re-applied to. The rotation will be discarded now. " \
-                            "Once a data exists again, you need to reapply the following rotation matrix yourself: "+str(self.rotation))
-                            del self.rotation
-                else:
-                    print("No parameters/attributes from outputFile were loaded because the entered parameters are different.")
+                        if k in input_params: input_params.remove(k)
+                        loaded_params.append(k)
+                print(f"These parameters/attributes were filled new: {input_params}")
+                print(f"These parameters/attributes from outputFile were loaded: {str(loaded_params)}")
+                print("Attention: Loaded results are likely 'wrong' if some inputs are different than before!")
+                # handle the rotation restoring:
+                if hasattr(self, "rotation"):
+                    print("A rotation was found in the attributes")
+                    if getattr(self, "data", None) is not None:
+                        print("The rotation will be re-applied to the data now.")
+                        self.apply_rotation(matrix=self.rotation, replace=True)
+                    else:
+                        print("No data exists that the rotation can be re-applied to. The rotation will be discarded now. " \
+                        "Once a data exists again, you need to reapply the following rotation matrix yourself: "+str(self.rotation))
+                        del self.rotation
             except: # In this case, self.outputFile is just the location where future results are supposed to be stored
                 print("Results will be saved by default at "+self.outputFile)
         
@@ -134,10 +132,29 @@ class BrightifyModel:
         # --- 3. Final check that we now have all that we need (should do that in the child classes too for their special attributes) ---
         for attr in ["primary_protons", "pCurrent", "pos_size", "dir_size", "input_cap", "data", "filter"]:
             if getattr(self, attr, None) is None:
-                raise ValueError("The model is missing a critical attribute: "+attr)
+                print("The model is missing a critical attribute: "+attr)
 
+    def reset_data(self, new_inputFile=None, new_input_cap=None):
+        """Optionally update self.inputFile and/or self.input_cap, 
+        then try to load inputFile's contents into self.data, using self.input_cap.
+        Initialize self.data = None on failure (unless already filled).
+        """
+        if new_inputFile:
+            self.inputFile=new_inputFile
+            print(f"inputFile set to: {self.inputFile}")
+        if new_input_cap:
+            self.input_cap=new_input_cap
+            print(f"input_cap set to: {self.input_cap}")
+        try:
+            self.data = self._read_mcpl_data(inputFile=self.inputFile, input_cap=self.input_cap)
+        except:
+            print("Loading of the data has failed.")
+        finally:
+            if not hasattr(self, "data"):
+                self.data = None
+                  
     @staticmethod
-    def read_mcpl_data(inputFile, input_cap=None):
+    def _read_mcpl_data(inputFile, input_cap=None):
         # Read the MCPL file (format used for Brightify input files)
         myfile=mcpl.MCPLFile(inputFile, blocklength=1_000_000)
         # Loop through each particle block in the MCPL file and store data
@@ -333,8 +350,11 @@ class BrightifyModel:
         Method to reset the filter to include all data.
         Resets the filter so that no data is excluded by default.
         """
-        self.filter = self.data.index >= 0
-        print(f"[Brightify] Filter reset. New amount of particles: {self.filter.sum()}")
+        self.filter = self.data.index >= 0 if self.data is not None else None
+        if self.filter is not None:
+            print(f"[Brightify] Filter reset. New amount of particles: {self.filter.sum()}")
+        else:
+            print("Filter reset to None because data is None.")
     
     def apply_filter(self, particle=None, energy=None, x=None, y=None):
         """
@@ -563,18 +583,19 @@ class Flat(BrightifyModel):
         # --- 3. Final check that we now have all that we need (no need to check parent attributes) ---
         for attr in ["pos_size_x", "pos_size_y", "pos_size"]:
             if getattr(self, attr, None) is None:
-                raise ValueError("The model is missing a critical attribute: "+attr)
+                print("The model is missing a critical attribute: "+attr)
 
         # --- 4. Evaluate data and suggest rotation ---
-        constant_columns = set()
-        for col in ("x", "y", "z"):
-            mean = self.data[col].mean()
-            if np.allclose(self.data[col], mean):
-                constant_columns.add(col)
-        if "z" in constant_columns:
-            pass
-        elif "x" in constant_columns or "y" in constant_columns:
-            print("It has been detected that the position z coordinate is not constant, but x or y is.",
+        if getattr(self, "data", None) is not None:
+            constant_columns = set()
+            for col in ("x", "y", "z"):
+                mean = self.data[col].mean()
+                if np.allclose(self.data[col], mean):
+                    constant_columns.add(col)
+            if "z" in constant_columns:
+                pass
+            elif "x" in constant_columns or "y" in constant_columns:
+                print("It has been detected that the position z coordinate is not constant, but x or y is.",
                   "\nAs the Flat model code relies on z being the normal on the brightness map surface spanned by x and y,",
                   "\nit is highly recommended to use flat_model.apply_rotation(), which does allow for simple axis swaps too.")
 
@@ -659,6 +680,7 @@ class Flat(BrightifyModel):
         common_keys = (
             'inputFile', 'primary_protons', 'pCurrent', 'pos_size', 'dir_size',
             'input_cap',
+            'pos_size_x', 'pos_size_y',
             'particle', 'energy', 'dir_window', 'x_min', 'x_max', 'y_min',
             'y_max', 'x_range', 'y_range',
             'x_mesh', 'y_mesh', 'z_mesh', 'total_neutrons', 'total_weights',
@@ -1197,7 +1219,7 @@ class Spherical(BrightifyModel):
         # --- 3. Final check that we now have all that we need (no need to check parent attributes) ---
         for attr in ["radius", "spiral_points", "spiral"]:
             if getattr(self, attr, None) is None:
-                raise ValueError("The model is missing a critical attribute: "+attr)
+                print("The model is missing a critical attribute: "+attr)
 
     def spherical_filter_func(self, data_filt, vec):
         """
@@ -1292,7 +1314,8 @@ class Spherical(BrightifyModel):
         # Specify the keys of the attributes to save
         keys = ('inputFile', 'primary_protons', 'pCurrent', 'pos_size', 'dir_size',
                 'input_cap',
-                'particle', 'energy', 'radius', 'spiral_points', 'spiral',
+                'radius', 'spiral_points', 'spiral',
+                'particle', 'energy',
                 'pos_window', 'dir_window', 'total_neutrons', 'total_weights',
                 'window_weights', 'total_mean', 'relative_error', 'mean_directions',
                 'mean_directions_window', 'rotation'
