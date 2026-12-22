@@ -160,6 +160,7 @@ class BrightifyModel:
                 if total_amount >= input_cap:
                     break
         data = pd.concat(datas, ignore_index=True).iloc[:input_cap]
+        print(f"[Brightify] {len(data)} particles were read from {str(inputFile)}.")
         return data
 
     # @staticmethod
@@ -287,7 +288,6 @@ class BrightifyModel:
         del self.rotation
         print("Rotation was reset.")
 
-
     @property
     def data_filter(self):
         """
@@ -295,8 +295,7 @@ class BrightifyModel:
         Returns the data that matches the current filter conditions.
         """
         return self.data[self.filter]
-    
-    
+        
     @property
     def brightness(self):
         """
@@ -314,7 +313,6 @@ class BrightifyModel:
         """
         
         return self.sigma / np.sqrt(self.window_weights)
-
 
     def compute_sigma(self, slice_filt_i, Wt_sq_sum, Am, window_weight):
         """
@@ -335,7 +333,6 @@ class BrightifyModel:
         Resets the filter so that no data is excluded by default.
         """
         self.filter = self.data.index >= 0
-    
     
     def apply_filter(self, particle=None, energy=None, x=None, y=None):
         """
@@ -368,7 +365,6 @@ class BrightifyModel:
             self.filter &= (self.data['y'] >= self.yf[0])
             self.filter &= (self.data['y'] <= self.yf[1])
             
-    
     def calculate_properties(self, data_filt, shape1D, shape2D, 
                              slice_filter_func, points, forced_direction=None):
         """
@@ -420,8 +416,7 @@ class BrightifyModel:
     
             # Weighted direction
             self.mean_directions_window[i] = direction_vec * self.window_weights[i]
-        
-        
+          
     def calculate_properties_adaptive(self, data_filt, shape1D, shape2D, 
                                   slice_filter_func, points, bins_cart=35, threshold_frac=0.98):
         """
@@ -572,14 +567,12 @@ class Spherical(BrightifyModel):
             if getattr(self, attr, None) is None:
                 raise ValueError("The model is missing a critical attribute: "+attr)
 
-        
     def spherical_filter_func(self, data_filt, vec):
         """
         Filtering function specific to the Spherical subclass. 
         It filters `slice_i` based on the cosine of the angle between `vec` and `data_filt`.
         """
         return data_filt[fc.cos_f(data_filt[pos], vec) > self.pos_window]
-    
 
     def calculate(self):
         data_filt = self.data_filter
@@ -590,7 +583,7 @@ class Spherical(BrightifyModel):
                                           self.spiral.shape,
                                           self.spherical_filter_func,
                                           self.spiral)            
-       
+ 
     def spiral_scan(spiral_points):
         """
         This function generates a spiral scan based on the golden spiral pattern.
@@ -614,7 +607,6 @@ class Spherical(BrightifyModel):
         
         # Convert the spherical coordinates (theta, phi) to Cartesian coordinates
         return fc.spher2cart(1, spiral_theta, spiral_phi)
-    
 
     def plot(self):
         """
@@ -651,7 +643,6 @@ class Spherical(BrightifyModel):
                     The input data was transformed by applying the following rotation matrix R in the sense `R * (x,y,z)^T` (column vectors):\n"
                     +str(self.rotation))
         return fig, ax
-
 
     def save(self, outputFile=None):
         """
@@ -767,7 +758,6 @@ class Flat(BrightifyModel):
             print("It has been detected that the position z coordinate is not constant, but x or y is.",
                   "\nAs the Flat model code relies on z being the normal on the brightness map surface spanned by x and y,",
                   "\nit is highly recommended to use flat_model.apply_rotation(), which does allow for simple axis swaps too.")
-
 
     #------------------ Helper: prepare meshgrid ------------------#
     def prepare_vectors(self):
@@ -1119,8 +1109,6 @@ class Flat(BrightifyModel):
 #        dataDict = {'r_err': r_err, 'brightness': brightness, 'value_D': weight}
         return self.brightness, self.relative_error
 
-
- 
     def surface_crossing_all_surface(self):
         """   
         Method to calculate surface crossing for the entire surface
