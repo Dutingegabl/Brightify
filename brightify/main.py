@@ -50,9 +50,9 @@ class BrightifyModel:
         pCurrent: float
             Proton current.
         pos_size: float
-            Spatial size (area) of the position window.
+            Spatial size (area) of the position window in cm^2.
         dir_size: float
-            Size of the direction window in steradians.
+            Size of the direction window in sr (steradians). 
         input_cap: int
             Amount of particles the input data shall be limited to (before any filtering).
 
@@ -83,78 +83,115 @@ class BrightifyModel:
             raise ValueError("dir_size incorrect")
         if self.input_cap is not None and self.input_cap <= 0:
             raise ValueError("input_cap incorrect")
+
+        # Initialize data, filter and rotation:
+        self.data = None
+        self.rotation = None
+        self.filter = None
         
         # If an input file is provided, load the particle data from the file
         if self.inputFile is not None:
-            self.reset_data()
+            self.reset_data(new_inputFile=self.inputFile, new_input_cap=self.input_cap) # this initializes filter to include all particles, if successful loading of data
         
         # If an output file is provided, load previously saved attributes unless already initialized with a different value (except None)
         if self.outputFile is not None:
-            try: # Try to open and read the outputFile
-                with open(self.outputFile, 'rb') as f:
-                    dataDict = pkl.load(f)
-                old_inputFile = dataDict.pop("inputFile", None) # this removes the key (if it exists). In the below code, that is benefitial.
-                if old_inputFile != self.inputFile:
-                    print("Attention: The outputFile says that the previously used inputFile path is different from the entered inputFile parameter.")
-                    print("The previously used inputFile was located at "+str(old_inputFile))
-                if self.inputFile is None and old_inputFile is not None:
-                    print("The previous inputFile will be used now, because the entered inputFile parameter is None.")
-                    print(f"The previously used input particle cap was {dataDict.pop("input_cap", None)}.")
-                    print(f"The currently entered input particle cap is {self.input_cap} and will be used.")
-                    self.reset_data(new_inputFile=old_inputFile)
-
-                input_params = set(self.__dict__.keys())
-                loaded_params = []
-                for k,v in dataDict.items():
-                    if getattr(self, k, None) is None:
-                        self.__dict__[k] = v
-                        if k in input_params: input_params.remove(k)
-                        loaded_params.append(k)
-                print(f"These parameters/attributes were filled new: {input_params}")
-                print(f"These parameters/attributes from outputFile were loaded: {str(loaded_params)}")
-                print("Attention: Loaded results are likely 'wrong' if some inputs are different than before!")
-                # handle the rotation restoring:
-                if hasattr(self, "rotation"):
-                    print("A rotation was found in the attributes")
-                    if getattr(self, "data", None) is not None:
-                        print("The rotation will be re-applied to the data now.")
-                        self.apply_rotation(matrix=self.rotation, replace=True)
-                    else:
-                        print("No data exists that the rotation can be re-applied to. The rotation will be discarded now. " \
-                        "Once a data exists again, you need to reapply the following rotation matrix yourself: "+str(self.rotation))
-                        del self.rotation
-            except: # In this case, self.outputFile is just the location where future results are supposed to be stored
+            load_success = self.load(pklFile=self.outputFile)
+            if not load_success:
+                # In this case, self.outputFile is just the location where future results are supposed to be stored
                 print("Results will be saved by default at "+self.outputFile)
-        
-        # Reset filter to include all data initially    
-        self.reset_filter()
 
         # --- 3. Final check that we now have all that we need (should do that in the child classes too for their special attributes) ---
-        for attr in ["primary_protons", "pCurrent", "pos_size", "dir_size", "input_cap", "data", "filter"]:
+        for attr in ["primary_protons", "pCurrent", "pos_size", "dir_size", "data", "filter"]: # not allowed to be non-existing or None
             if getattr(self, attr, None) is None:
                 print("The model is missing a critical attribute: "+attr)
+        for attr in ["input_cap", "rotation"]: # allowed to be None but not non-existing
+            if not hasattr(self, attr):
+                print("The model is missing a critical attribute: "+attr)
+
+
+
+    #------------------   load data   --------------------#
+    def load(self, pklFile):
+        """Load attribute values of a previously saved model (pickle file).
+        Current attributes with value None are overwritten by the pickle file.
+        """
+        try: # Try to open and read the outputFile
+            with open(pklFile, 'rb') as f:
+                dataDict = pkl.load(f)
+        except:
+            print("Could not open pklFile.")
+            return False
+
+        print("Pickle file was opened.")
+        # try to read previously used inputFile and input_cap, and to load the data:
+        pkl_inputFile = dataDict.pop("inputFile", None) # this removes the key (if it exists). In the below code, that is benefitial.
+        pkl_input_cap = dataDict.pop("input_cap", None)
+        if pkl_inputFile != self.inputFile:
+            print(f"Attention: The pklFile contains a different inputFile path than the model currently does.",
+                  f"\nCurrent: {self.inputFile}",
+                  f"\npklFile: {str(pkl_inputFile)}")
+            if pkl_inputFile is not None:
+                print("It will be attempted to load the data of the inputFile from the path found in pklFile.")
+                input_cap = self.input_cap if self.input_cap is not None else pkl_input_cap # pickle values have priority over None values
+                print(f"It will be attempted to load {"all" if input_cap is None else input_cap} particles.")
+                self.reset_data(new_inputFile=pkl_inputFile, new_input_cap=input_cap)
+        elif self.input_cap is None and pkl_input_cap is not None: # pickle values have priority over None values, but only need to do something if pickle has different value.
+            self.reset_data(new_inputFile=None,  # (inputFile is the same in both model and pklFile in this elif branch)
+                            new_input_cap=pkl_input_cap) #  we attempt to load the data new.
+        print("You can call reset_data(new_inputFile, new_input_cap) anytime.")
+
+        # load all remaining attributes from outputFile:
+        input_params = set(self.__dict__.keys())
+        loaded_params = []
+        for k,v in dataDict.items():
+            if getattr(self, k, None) is None: # overwrite if not existing or None
+                self.__dict__[k] = v
+                if k in input_params: input_params.remove(k)
+                loaded_params.append(k)
+        print(f"These attributes were filled without the pklFile: {input_params}")
+        print(f"These attributes were loaded from the pklFile : {str(loaded_params)}")
+        print("Attention: Loaded result attributes are likely 'wrong' if some inputs are different than before!")
+        
+        # handle the rotation restoring:
+        if self.rotation is not None:
+            print("A rotation was found.")
+            if self.data is not None:
+                print("The rotation will be re-applied to the data now.")
+                self.apply_rotation(matrix=self.rotation, replace=True)
+            else:
+                print("No data exists that the rotation can be re-applied to. The rotation will be discarded now. " \
+                "Once a data exists again, you need to reapply the following rotation matrix yourself: "+str(self.rotation))
+                self.rotation = None
+        return True
+
+
 
     def reset_data(self, new_inputFile=None, new_input_cap=None):
-        """Optionally update self.inputFile and/or self.input_cap, 
-        then try to load inputFile's contents into self.data, using self.input_cap.
-        Initialize self.data = None on failure (unless already filled).
+        """Try to load mcpl data into self.data.
+        Only on success update the self.inputFile and self.input_cap to the new values.
+        On success, RESET ROTATION and RESET FILTER.
+        Note: new_inputFile=None leads to self.inputFile being re-used.
+        new_input_cap=None implies no cap.
         """
-        if new_inputFile:
-            self.inputFile=new_inputFile
-            print(f"inputFile set to: {self.inputFile}")
-        if new_input_cap:
-            self.input_cap=new_input_cap
-            print(f"input_cap set to: {self.input_cap}")
+        if new_inputFile is None:
+            new_inputFile = self.inputFile
         try:
-            self.data = self._read_mcpl_data(inputFile=self.inputFile, input_cap=self.input_cap)
+            self.data = self._read_mcpl_data(inputFile=new_inputFile, input_cap=new_input_cap)
         except:
             print("Loading of the data has failed.")
-        finally:
-            if not hasattr(self, "data"):
-                self.data = None
+        else:
+            print("Loading of the data was successful.")
+            self.inputFile=new_inputFile
+            print(f"inputFile set to: {self.inputFile}")
+            self.input_cap=new_input_cap
+            print(f"input_cap set to: {self.input_cap}")
+            self.reset_rotation()
+            self.reset_filter()
                   
     @staticmethod
     def _read_mcpl_data(inputFile, input_cap=None):
+        if inputFile is None:
+            raise ValueError("inputFile musn't be None")
         # Read the MCPL file (format used for Brightify input files)
         myfile=mcpl.MCPLFile(inputFile, blocklength=1_000_000)
         # Loop through each particle block in the MCPL file and store data
@@ -259,7 +296,7 @@ class BrightifyModel:
         self.reset_filter()
         print("A coordinate rotation has been applied, and therefore the filter was reset.")
         # store/update rotation
-        if replace or not hasattr(self, "rotation"):
+        if replace or self.rotation is None:
             self.rotation = R
         else:
             self.rotation = R @ self.rotation
@@ -292,18 +329,15 @@ class BrightifyModel:
         """
             Reset rotation of coordinates. Resets filter too.
             - undo: Set True if you want to apply the inverse of previous rotation(s) done to the data. 
-            Set to False if you just want to delete the attribute that stores the applied rotations, and do not want to change the data.
+            Set to False if you just want to reset the attribute that stores the applied rotations, and do not want to change the data.
 
             ATTENTION: 1. The filter will be reset. 2. After rotation-undoing, spatial data filters you apply need to be written with the new coordinates in mind!
         """
-        if not hasattr(self, "rotation"):
-            print("No rotation found to reset.")
-            return
-        if undo:
+        if undo and self.rotation is not None:
             print("Undoing rotation...")
             self._rotation_chunked(self.rotation)
+        self.rotation = None
         self.reset_filter()
-        del self.rotation
         print("Rotation was reset.")
 
     @property
@@ -329,7 +363,6 @@ class BrightifyModel:
         method to calculate relative error based on the standard deviation
         (sigma).
         """
-        
         return self.sigma / np.sqrt(self.window_weights)
 
     def compute_sigma(self, slice_filt_i, Wt_sq_sum, Am, window_weight):
@@ -350,19 +383,16 @@ class BrightifyModel:
         Method to reset the filter to include all data.
         Resets the filter so that no data is excluded by default.
         """
-        self.filter = self.data.index >= 0 if self.data is not None else None
-        if self.filter is not None:
-            print(f"[Brightify] Filter reset. New amount of particles: {self.filter.sum()}")
-        else:
-            print("Filter reset to None because data is None.")
+        self.filter = self.data.index >= 0
+        print(f"[Brightify] Filter reset. New amount of particles: {self.filter.sum()}")
     
     def apply_filter(self, particle=None, energy=None, x=None, y=None):
         """
         Applies filters to the particle data based on the given criteria:
         - particle: Type of particle (e.g., 'proton', 'neutron')
-        - energy: Energy range to filter particles by
-        - x: x-position range to filter particles by
-        - y: y-position range to filter particles by
+        - energy: Energy range to filter particles by, in MeV
+        - x: x-position range to filter particles by, in cm
+        - y: y-position range to filter particles by, in cm
         """
         # If a particle type is specified, filter by the particle's PDG code
         if particle:
@@ -550,11 +580,11 @@ class Flat(BrightifyModel):
         pCurrent: float
             Proton current.
         pos_size_x: float
-            Horizontal size of the position window.
+            Horizontal size of the position window in cm.
         pos_size_y: float
-            Vertical size of the position window.
+            Vertical size of the position window in cm.
         dir_size: float
-            Size of the direction window in steradians.
+            Size of the direction window in sr (steradians).
         input_cap: int
             Particle amount limitation.
 
@@ -581,12 +611,13 @@ class Flat(BrightifyModel):
                          input_cap=input_cap)
 
         # --- 3. Final check that we now have all that we need (no need to check parent attributes) ---
+        # Not allowed to be non-existing or None:
         for attr in ["pos_size_x", "pos_size_y", "pos_size"]:
             if getattr(self, attr, None) is None:
                 print("The model is missing a critical attribute: "+attr)
 
         # --- 4. Evaluate data and suggest rotation ---
-        if getattr(self, "data", None) is not None:
+        if self.data is not None:
             constant_columns = set()
             for col in ("x", "y", "z"):
                 mean = self.data[col].mean()
@@ -662,7 +693,7 @@ class Flat(BrightifyModel):
             raise ValueError(f"Unknown calculation method: {method}")
 
     #------------------   save data   --------------------#
-    def save(self, outputFile=None, method="adaptive"):
+    def save(self, outputFile=None, method="adaptive", overwrite=False):
         """
         Saves the model's data to a pickle file for future use.
         
@@ -672,7 +703,9 @@ class Flat(BrightifyModel):
             The output file path where the data will be saved. If None is provided, the outputFile that was specified at model creation is used.
         method : str
             The calculation method that was used ("adaptive", "mean" or "normal"). It determines which of the models attributes are included in the save.
-        
+        overwrite : bool
+            Whether or not to overwrite an existing file at `outputFile`.
+
         Returns
         -------
         None.
@@ -704,22 +737,13 @@ class Flat(BrightifyModel):
         if outputFile is None:
             outputFile = self.outputFile
 
-        with open(outputFile, 'xb') as f:
-            pkl.dump(dataDict, f)
+        if not overwrite:
+            with open(outputFile, 'xb') as f:
+                pkl.dump(dataDict, f)
+        else:
+            with open(outputFile, 'wb') as f:
+                pkl.dump(dataDict, f)
 
-    #------------------   load data   --------------------#
-    def load(self, inputFile):
-        """
-        Load saved brightness data into the Flat object.
-        """
-        with open(inputFile, 'rb') as f:
-            dataDict = pkl.load(f)
-    
-        # Restore attributes to self
-        for key, value in dataDict.items():
-            setattr(self, key, value)
-    
-        return self
 
     #------------------ Unified plotting ------------------#
     @staticmethod
@@ -897,7 +921,7 @@ class Flat(BrightifyModel):
         fig, ax
             The Matplotlib figure and axes for further customization.
         """
-        if hasattr(self, "rotation"):
+        if self.rotation is not None:
             print("Attention: This plot is displaying data in new coordinates compared to the input data. \
                 The input data was transformed by applying the following rotation matrix R in the sense `R * (x,y,z)^T` (column vectors):\n"
                 +str(self.rotation))
@@ -920,7 +944,7 @@ class Flat(BrightifyModel):
         fig, ax
             The Matplotlib figure and axes for further customization.
         """
-        if hasattr(self, "rotation"):
+        if self.rotation is not None:
             print("Attention: This plot is displaying data in new coordinates compared to the input data. \
                 The input data was transformed by applying the following rotation matrix R in the sense `R * (x,y,z)^T` (column vectors):\n"
                 +str(self.rotation))
@@ -988,6 +1012,198 @@ class Flat(BrightifyModel):
         return self.brightness, self.relative_error     
 
 
+
+class Spherical(BrightifyModel):
+    def __init__(self, inputFile=None, outputFile=None, primary_protons=None, 
+                 pCurrent=None, pos_size=None, dir_size=None, radius=None,
+                 spiral_points=None, input_cap=None):
+        """
+        Initialize the Spherical model, which is a subclass of BrightifyModel.
+        
+        Parameters
+        ----------
+        inputFile: str
+            Path to the input file containing particle data.
+        outputFile: str
+            Path to the output file where results are saved.
+        primary_protons: int
+            Number of primary protons; Can be found in standard output file of MC code.
+        pCurrent: float
+            Proton current.
+        pos_size: float
+            Spatial size (area) of the position window in cm^2.
+        dir_size: float
+            Size of the direction window in sr (steradians).
+        radius : float
+            radius of the spherical shell of the dump source defined by user, in cm.
+        spiral_points : int
+            number of points for spiral scan.
+        input_cap : int
+            Particle amount limitation.
+
+        Returns
+        -------
+        None.
+        """
+
+        # --- 1. Assign attributes (only those that super() doesn't already assign), converting to correct types (unless None) --- 
+        self.radius = float(radius) if radius is not None else None
+        self.spiral_points = int(spiral_points) if spiral_points is not None else None
+
+        # --- 2. Check correctness (unless None) and calculate additional attributes ---
+        if self.radius is not None and self.radius <= 0:
+            raise ValueError("radius incorrect")
+        if self.spiral_points is not None:
+            if self.spiral_points >= 1:
+                self.spiral = Spherical.spiral_scan(self.spiral_points)
+            else:
+                raise ValueError("spiral_points incorrect")
+               
+        # Initialize the parent class (BrightifyModel) with relevant arguments
+        super().__init__(inputFile=inputFile, outputFile=outputFile,
+                         primary_protons=primary_protons, pCurrent=pCurrent, 
+                         pos_size=pos_size,
+                         dir_size=dir_size,
+                         input_cap=input_cap)
+        
+        # --- 3. Final check that we now have all that we need (no need to check parent attributes) ---
+        for attr in ["radius", "spiral_points", "spiral"]: # Not allowed to be non-existing or None
+            if getattr(self, attr, None) is None:
+                print("The model is missing a critical attribute: "+attr)
+
+    def spherical_filter_func(self, data_filt, vec):
+        """
+        Filtering function specific to the Spherical subclass. 
+        It filters `slice_i` based on the cosine of the angle between `vec` and `data_filt`.
+        """
+        return data_filt[fc.cos_f(data_filt[pos], vec) > self.pos_window]
+
+    def calculate(self):
+        data_filt = self.data_filter
+        self.pos_window = 1 - self.pos_size / (2 * np.pi * self.radius**2)  # Position window
+        self.dir_window = 1 - self.dir_size / (2 * np.pi)  # Direction window (d(omega) = dS/r^2)
+    
+        return self.calculate_properties(data_filt, self.spiral.shape[0],
+                                          self.spiral.shape,
+                                          self.spherical_filter_func,
+                                          self.spiral)            
+ 
+    def spiral_scan(spiral_points):
+        """
+        This function generates a spiral scan based on the golden spiral pattern.
+        
+        Parameters
+        ----------
+        spiral_points : int
+            The number of points for the spiral scan.
+        
+        Returns
+        -------
+        np.ndarray
+            An array of coordinates representing the points of the spiral in spherical coordinates (theta, phi).
+        """
+        assert type(int(spiral_points)) == int
+        
+        # Generate the spiral angles (theta, phi) based on the golden spiral pattern
+        indices = np.arange(0, spiral_points, dtype=np.float64) + 0.5
+        spiral_theta = np.arccos(1 - 2 * indices / spiral_points)
+        spiral_phi = np.pi * (1 + 5**0.5) * indices
+        
+        # Convert the spherical coordinates (theta, phi) to Cartesian coordinates
+        return fc.spher2cart(1, spiral_theta, spiral_phi)
+
+    def plot(self):
+        """
+        Plots a 3D brightness map of the spherical shell.
+
+        Returns
+        -------
+        fig, ax
+            The Matplotlib figure and 3D axes for further customization.
+        """
+
+        fig = plt.figure()
+        ax = fig.add_subplot(111, projection='3d')
+        sc = ax.scatter(
+            self.spiral[:,2], self.spiral[:,1], self.spiral[:,0],
+            c=self.brightness, cmap=plt.cm.magma, vmin=0 #c=self.window_weights
+            )
+        ax.quiver(0, 0, 0, 1, 0, 0, color='r', length=1.0, normalize=True)
+        ax.text(1.5, 0, 0, "Z", color='r')
+        ax.quiver(0, 0, 0, 0, 1, 0, color='g', length=1.0, normalize=True)
+        ax.text(0, 1.5, 0, "Y", color='g')
+        ax.quiver(0, 0, 0, 0, 0, 1, color='b', length=1.0, normalize=True)
+        ax.text(0, 0, 1.5, "X", color='b')
+        ax.quiver(
+            self.spiral[:,2], self.spiral[:,1], self.spiral[:,0], 
+            self.mean_directions_window[:,2],
+            self.mean_directions_window[:,1],
+            self.mean_directions_window[:,0],
+            length=0.0001
+            )
+        fig.colorbar(sc, ax=ax)
+        if self.rotation is not None:
+            print("Attention: This plot is displaying data in new coordinates compared to the input data. \
+                    The input data was transformed by applying the following rotation matrix R in the sense `R * (x,y,z)^T` (column vectors):\n"
+                    +str(self.rotation))
+        return fig, ax
+
+    def save(self, outputFile=None, overwrite=False):
+        """
+        Saves the model's data to a pickle file for future use.
+        
+        Parameters
+        ----------
+        outputFile : str
+            The output file path where the data will be saved. If None is provided, the outputFile that was specified at model creation is used.
+        overwrite : bool
+            Whether or not to overwrite an existing file at `outputFile`.
+
+        Returns
+        -------
+        None.
+        """
+        # Specify the keys of the attributes to save
+        keys = ('inputFile', 'primary_protons', 'pCurrent', 'pos_size', 'dir_size',
+                'input_cap',
+                'radius', 'spiral_points', 'spiral',
+                'particle', 'energy',
+                'pos_window', 'dir_window', 'total_neutrons', 'total_weights',
+                'window_weights', 'total_mean', 'relative_error', 'mean_directions',
+                'mean_directions_window', 'rotation'
+                )
+        
+        # Create a dictionary of data to save
+        dataDict = {k: self.__dict__[k] for k in keys if k in self.__dict__}
+
+        if outputFile is None:
+            outputFile = self.outputFile
+        
+        # Save the data dictionary to a pickle file
+        if not overwrite:
+            with open(outputFile, 'xb') as f:
+                pkl.dump(dataDict, f)        
+        else:
+            with open(outputFile, 'wb') as f:
+                pkl.dump(dataDict, f)        
+  
+    def summary(self):
+        """
+        Returns a summary of the results of the spherical scan.
+        
+        Returns
+        -------
+        dict
+            A dictionary containing spiral points, mean directions, and brightness.
+        """
+        summaryDict = {
+            'spiral': [*self.spiral],
+            'mean_directions': [*self.mean_directions],
+            'brightness': [*self.brightness]
+            }
+        return summaryDict
+        
+    
 class LowMemFlat(Flat):
     @staticmethod
     def _sum_and_mean_wt_sq(series, chunk_size=2_000_000):
@@ -1154,197 +1370,13 @@ class LowMemFlat(Flat):
             flush=True,
         )
 
-    def save(self, outputFile=None, method="adaptive"):
+    def save(self, outputFile=None, method="adaptive", overwrite=False):
+        # first remove "hist" and "hist_edges" if they are None so a person loading the
+        # saved file doesn't wonder why the hist attributes are not producing anything
         if getattr(self, "hist", None) is None:
             self.__dict__.pop("hist", None)
         if getattr(self, "hist_edges", None) is None:
             self.__dict__.pop("hist_edges", None)
-        return super().save(outputFile=outputFile, method=method)
+        return super().save(outputFile=outputFile, method=method, overwrite=overwrite)
 
    
-
-class Spherical(BrightifyModel):
-    def __init__(self, inputFile=None, outputFile=None, primary_protons=None, 
-                 pCurrent=None, pos_size=None, dir_size=None, radius=None,
-                 spiral_points=None, input_cap=None):
-        """
-        Initialize the Spherical model, which is a subclass of BrightifyModel.
-        
-        Parameters
-        ----------
-        inputFile: str
-            Path to the input file containing particle data.
-        outputFile: str
-            Path to the output file where results are saved.
-        primary_protons: int
-            Number of primary protons; Can be found in standard output file of MC code.
-        pCurrent: float
-            Proton current.
-        pos_size: float
-            Spatial size (area) of the position window.
-        dir_size: float
-            Size of the direction window in steradians.
-        radius : float
-            radius of the spherical shell of the dump source defined by user.
-        spiral_points : int
-            number of points for spiral scan.
-        input_cap : int
-            Particle amount limitation.
-
-        Returns
-        -------
-        None.
-        """
-
-        # --- 1. Assign attributes (only those that super() doesn't already assign), converting to correct types (unless None) --- 
-        self.radius = float(radius) if radius is not None else None
-        self.spiral_points = int(spiral_points) if spiral_points is not None else None
-
-        # --- 2. Check correctness (unless None) and calculate additional attributes ---
-        if self.radius is not None and self.radius <= 0:
-            raise ValueError("radius incorrect")
-        if self.spiral_points is not None:
-            if self.spiral_points >= 1:
-                self.spiral = Spherical.spiral_scan(self.spiral_points)
-            else:
-                raise ValueError("spiral_points incorrect")
-               
-        # Initialize the parent class (BrightifyModel) with relevant arguments
-        super().__init__(inputFile=inputFile, outputFile=outputFile,
-                         primary_protons=primary_protons, pCurrent=pCurrent, 
-                         pos_size=pos_size,
-                         dir_size=dir_size,
-                         input_cap=input_cap)
-        
-        # --- 3. Final check that we now have all that we need (no need to check parent attributes) ---
-        for attr in ["radius", "spiral_points", "spiral"]:
-            if getattr(self, attr, None) is None:
-                print("The model is missing a critical attribute: "+attr)
-
-    def spherical_filter_func(self, data_filt, vec):
-        """
-        Filtering function specific to the Spherical subclass. 
-        It filters `slice_i` based on the cosine of the angle between `vec` and `data_filt`.
-        """
-        return data_filt[fc.cos_f(data_filt[pos], vec) > self.pos_window]
-
-    def calculate(self):
-        data_filt = self.data_filter
-        self.pos_window = 1 - self.pos_size / (2 * np.pi * self.radius**2)  # Position window
-        self.dir_window = 1 - self.dir_size / (2 * np.pi)  # Direction window (d(omega) = dS/r^2)
-    
-        return self.calculate_properties(data_filt, self.spiral.shape[0],
-                                          self.spiral.shape,
-                                          self.spherical_filter_func,
-                                          self.spiral)            
- 
-    def spiral_scan(spiral_points):
-        """
-        This function generates a spiral scan based on the golden spiral pattern.
-        
-        Parameters
-        ----------
-        spiral_points : int
-            The number of points for the spiral scan.
-        
-        Returns
-        -------
-        np.ndarray
-            An array of coordinates representing the points of the spiral in spherical coordinates (theta, phi).
-        """
-        assert type(int(spiral_points)) == int
-        
-        # Generate the spiral angles (theta, phi) based on the golden spiral pattern
-        indices = np.arange(0, spiral_points, dtype=np.float64) + 0.5
-        spiral_theta = np.arccos(1 - 2 * indices / spiral_points)
-        spiral_phi = np.pi * (1 + 5**0.5) * indices
-        
-        # Convert the spherical coordinates (theta, phi) to Cartesian coordinates
-        return fc.spher2cart(1, spiral_theta, spiral_phi)
-
-    def plot(self):
-        """
-        Plots a 3D brightness map of the spherical shell.
-
-        Returns
-        -------
-        fig, ax
-            The Matplotlib figure and 3D axes for further customization.
-        """
-
-        fig = plt.figure()
-        ax = fig.add_subplot(111, projection='3d')
-        sc = ax.scatter(
-            self.spiral[:,2], self.spiral[:,1], self.spiral[:,0],
-            c=self.brightness, cmap=plt.cm.magma, vmin=0 #c=self.window_weights
-            )
-        ax.quiver(0, 0, 0, 1, 0, 0, color='r', length=1.0, normalize=True)
-        ax.text(1.5, 0, 0, "Z", color='r')
-        ax.quiver(0, 0, 0, 0, 1, 0, color='g', length=1.0, normalize=True)
-        ax.text(0, 1.5, 0, "Y", color='g')
-        ax.quiver(0, 0, 0, 0, 0, 1, color='b', length=1.0, normalize=True)
-        ax.text(0, 0, 1.5, "X", color='b')
-        ax.quiver(
-            self.spiral[:,2], self.spiral[:,1], self.spiral[:,0], 
-            self.mean_directions_window[:,2],
-            self.mean_directions_window[:,1],
-            self.mean_directions_window[:,0],
-            length=0.0001
-            )
-        fig.colorbar(sc, ax=ax)
-        if hasattr(self, "rotation"):
-            print("Attention: This plot is displaying data in new coordinates compared to the input data. \
-                    The input data was transformed by applying the following rotation matrix R in the sense `R * (x,y,z)^T` (column vectors):\n"
-                    +str(self.rotation))
-        return fig, ax
-
-    def save(self, outputFile=None):
-        """
-        Saves the model's data to a pickle file for future use.
-        
-        Parameters
-        ----------
-        outputFile : str
-            The output file path where the data will be saved. If None is provided, the outputFile that was specified at model creation is used.
-        
-        Returns
-        -------
-        None.
-        """
-        # Specify the keys of the attributes to save
-        keys = ('inputFile', 'primary_protons', 'pCurrent', 'pos_size', 'dir_size',
-                'input_cap',
-                'radius', 'spiral_points', 'spiral',
-                'particle', 'energy',
-                'pos_window', 'dir_window', 'total_neutrons', 'total_weights',
-                'window_weights', 'total_mean', 'relative_error', 'mean_directions',
-                'mean_directions_window', 'rotation'
-                )
-        
-        # Create a dictionary of data to save
-        dataDict = {k: self.__dict__[k] for k in keys if k in self.__dict__}
-
-        if outputFile is None:
-            outputFile = self.outputFile
-        
-        # Save the data dictionary to a pickle file
-        with open(outputFile, 'xb') as f:
-            pkl.dump(dataDict, f)        
-    
-    def summary(self):
-        """
-        Returns a summary of the results of the spherical scan.
-        
-        Returns
-        -------
-        dict
-            A dictionary containing spiral points, mean directions, and brightness.
-        """
-        summaryDict = {
-            'spiral': [*self.spiral],
-            'mean_directions': [*self.mean_directions],
-            'brightness': [*self.brightness]
-            }
-        return summaryDict
-        
-    

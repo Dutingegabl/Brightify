@@ -36,7 +36,7 @@ def test_flat_invalid_pos_size():
         )
 
 def test_read_mcpl_data():
-    df = BrightifyModel.read_mcpl_data("./tests/data.mcpl.gz")
+    df = BrightifyModel._read_mcpl_data("./tests/data.mcpl.gz")
     assert isinstance(df, pd.DataFrame)
     assert not df.empty
     assert "Kf" in df.columns
