@@ -562,6 +562,197 @@ class BrightifyModel:
             self.mean_directions_window[i] = self.mean_directions[i] * self.window_weights[i]
 
 
+class Spherical(BrightifyModel):
+    def __init__(self, inputFile=None, outputFile=None, primary_protons=None, 
+                 pCurrent=None, pos_size=None, dir_size=None, radius=None,
+                 spiral_points=None, input_cap=None):
+        """
+        Initialize the Spherical model, which is a subclass of BrightifyModel.
+        
+        Parameters
+        ----------
+        inputFile: str
+            Path to the input file containing particle data.
+        outputFile: str
+            Path to the output file where results are saved.
+        primary_protons: int
+            Number of primary protons; Can be found in standard output file of MC code.
+        pCurrent: float
+            Proton current.
+        pos_size: float
+            Spatial size (area) of the position window in cm^2.
+        dir_size: float
+            Size of the direction window in sr (steradians).
+        radius : float
+            radius of the spherical shell of the dump source defined by user, in cm.
+        spiral_points : int
+            number of points for spiral scan.
+        input_cap : int
+            Particle amount limitation.
+
+        Returns
+        -------
+        None.
+        """
+
+        # --- 1. Assign attributes (only those that super() doesn't already assign), converting to correct types (unless None) --- 
+        self.radius = float(radius) if radius is not None else None
+        self.spiral_points = int(spiral_points) if spiral_points is not None else None
+
+        # --- 2. Check correctness (unless None) and calculate additional attributes ---
+        if self.radius is not None and self.radius <= 0:
+            raise ValueError("radius incorrect")
+        if self.spiral_points is not None:
+            if self.spiral_points >= 1:
+                self.spiral = Spherical.spiral_scan(self.spiral_points)
+            else:
+                raise ValueError("spiral_points incorrect")
+               
+        # Initialize the parent class (BrightifyModel) with relevant arguments
+        super().__init__(inputFile=inputFile, outputFile=outputFile,
+                         primary_protons=primary_protons, pCurrent=pCurrent, 
+                         pos_size=pos_size,
+                         dir_size=dir_size,
+                         input_cap=input_cap)
+        
+        # --- 3. Final check that we now have all that we need (no need to check parent attributes) ---
+        for attr in ["radius", "spiral_points", "spiral"]: # Not allowed to be non-existing or None
+            if getattr(self, attr, None) is None:
+                print("The model is missing a critical attribute: "+attr)
+
+    def spherical_filter_func(self, data_filt, vec):
+        """
+        Filtering function specific to the Spherical subclass. 
+        It filters `slice_i` based on the cosine of the angle between `vec` and `data_filt`.
+        """
+        return data_filt[fc.cos_f(data_filt[pos], vec) > self.pos_window]
+
+    def calculate(self):
+        data_filt = self.data_filter
+        self.pos_window = 1 - self.pos_size / (2 * np.pi * self.radius**2)  # Position window
+        self.dir_window = 1 - self.dir_size / (2 * np.pi)  # Direction window (d(omega) = dS/r^2)
+    
+        return self.calculate_properties(data_filt, self.spiral.shape[0],
+                                          self.spiral.shape,
+                                          self.spherical_filter_func,
+                                          self.spiral)            
+ 
+    def spiral_scan(spiral_points):
+        """
+        This function generates a spiral scan based on the golden spiral pattern.
+        
+        Parameters
+        ----------
+        spiral_points : int
+            The number of points for the spiral scan.
+        
+        Returns
+        -------
+        np.ndarray
+            An array of coordinates representing the points of the spiral in spherical coordinates (theta, phi).
+        """
+        assert type(int(spiral_points)) == int
+        
+        # Generate the spiral angles (theta, phi) based on the golden spiral pattern
+        indices = np.arange(0, spiral_points, dtype=np.float64) + 0.5
+        spiral_theta = np.arccos(1 - 2 * indices / spiral_points)
+        spiral_phi = np.pi * (1 + 5**0.5) * indices
+        
+        # Convert the spherical coordinates (theta, phi) to Cartesian coordinates
+        return fc.spher2cart(1, spiral_theta, spiral_phi)
+
+    def plot(self):
+        """
+        Plots a 3D brightness map of the spherical shell.
+
+        Returns
+        -------
+        fig, ax
+            The Matplotlib figure and 3D axes for further customization.
+        """
+
+        fig = plt.figure()
+        ax = fig.add_subplot(111, projection='3d')
+        sc = ax.scatter(
+            self.spiral[:,2], self.spiral[:,1], self.spiral[:,0],
+            c=self.brightness, cmap=plt.cm.magma, vmin=0 #c=self.window_weights
+            )
+        ax.quiver(0, 0, 0, 1, 0, 0, color='r', length=1.0, normalize=True)
+        ax.text(1.5, 0, 0, "Z", color='r')
+        ax.quiver(0, 0, 0, 0, 1, 0, color='g', length=1.0, normalize=True)
+        ax.text(0, 1.5, 0, "Y", color='g')
+        ax.quiver(0, 0, 0, 0, 0, 1, color='b', length=1.0, normalize=True)
+        ax.text(0, 0, 1.5, "X", color='b')
+        ax.quiver(
+            self.spiral[:,2], self.spiral[:,1], self.spiral[:,0], 
+            self.mean_directions_window[:,2],
+            self.mean_directions_window[:,1],
+            self.mean_directions_window[:,0],
+            length=0.0001
+            )
+        fig.colorbar(sc, ax=ax)
+        if self.rotation is not None:
+            print("Attention: This plot is displaying data in new coordinates compared to the input data. \
+                    The input data was transformed by applying the following rotation matrix R in the sense `R * (x,y,z)^T` (column vectors):\n"
+                    +str(self.rotation))
+        return fig, ax
+
+    def save(self, outputFile=None, overwrite=False):
+        """
+        Saves the model's data to a pickle file for future use.
+        
+        Parameters
+        ----------
+        outputFile : str
+            The output file path where the data will be saved. If None is provided, the outputFile that was specified at model creation is used.
+        overwrite : bool
+            Whether or not to overwrite an existing file at `outputFile`.
+
+        Returns
+        -------
+        None.
+        """
+        # Specify the keys of the attributes to save
+        keys = ('inputFile', 'primary_protons', 'pCurrent', 'pos_size', 'dir_size',
+                'input_cap',
+                'radius', 'spiral_points', 'spiral',
+                'particle', 'energy',
+                'pos_window', 'dir_window', 'total_neutrons', 'total_weights',
+                'window_weights', 'total_mean', 'relative_error', 'mean_directions',
+                'mean_directions_window', 'rotation'
+                )
+        
+        # Create a dictionary of data to save
+        dataDict = {k: self.__dict__[k] for k in keys if k in self.__dict__}
+
+        if outputFile is None:
+            outputFile = self.outputFile
+        
+        # Save the data dictionary to a pickle file
+        if not overwrite:
+            with open(outputFile, 'xb') as f:
+                pkl.dump(dataDict, f)        
+        else:
+            with open(outputFile, 'wb') as f:
+                pkl.dump(dataDict, f)        
+  
+    def summary(self):
+        """
+        Returns a summary of the results of the spherical scan.
+        
+        Returns
+        -------
+        dict
+            A dictionary containing spiral points, mean directions, and brightness.
+        """
+        summaryDict = {
+            'spiral': [*self.spiral],
+            'mean_directions': [*self.mean_directions],
+            'brightness': [*self.brightness]
+            }
+        return summaryDict
+        
+
 class Flat(BrightifyModel):
     def __init__(self, inputFile=None, outputFile=None, primary_protons=None, 
                  pCurrent=None, pos_size_x=None, pos_size_y=None, dir_size=None, input_cap=None):
@@ -1011,198 +1202,6 @@ class Flat(BrightifyModel):
                         
         return self.brightness, self.relative_error     
 
-
-
-class Spherical(BrightifyModel):
-    def __init__(self, inputFile=None, outputFile=None, primary_protons=None, 
-                 pCurrent=None, pos_size=None, dir_size=None, radius=None,
-                 spiral_points=None, input_cap=None):
-        """
-        Initialize the Spherical model, which is a subclass of BrightifyModel.
-        
-        Parameters
-        ----------
-        inputFile: str
-            Path to the input file containing particle data.
-        outputFile: str
-            Path to the output file where results are saved.
-        primary_protons: int
-            Number of primary protons; Can be found in standard output file of MC code.
-        pCurrent: float
-            Proton current.
-        pos_size: float
-            Spatial size (area) of the position window in cm^2.
-        dir_size: float
-            Size of the direction window in sr (steradians).
-        radius : float
-            radius of the spherical shell of the dump source defined by user, in cm.
-        spiral_points : int
-            number of points for spiral scan.
-        input_cap : int
-            Particle amount limitation.
-
-        Returns
-        -------
-        None.
-        """
-
-        # --- 1. Assign attributes (only those that super() doesn't already assign), converting to correct types (unless None) --- 
-        self.radius = float(radius) if radius is not None else None
-        self.spiral_points = int(spiral_points) if spiral_points is not None else None
-
-        # --- 2. Check correctness (unless None) and calculate additional attributes ---
-        if self.radius is not None and self.radius <= 0:
-            raise ValueError("radius incorrect")
-        if self.spiral_points is not None:
-            if self.spiral_points >= 1:
-                self.spiral = Spherical.spiral_scan(self.spiral_points)
-            else:
-                raise ValueError("spiral_points incorrect")
-               
-        # Initialize the parent class (BrightifyModel) with relevant arguments
-        super().__init__(inputFile=inputFile, outputFile=outputFile,
-                         primary_protons=primary_protons, pCurrent=pCurrent, 
-                         pos_size=pos_size,
-                         dir_size=dir_size,
-                         input_cap=input_cap)
-        
-        # --- 3. Final check that we now have all that we need (no need to check parent attributes) ---
-        for attr in ["radius", "spiral_points", "spiral"]: # Not allowed to be non-existing or None
-            if getattr(self, attr, None) is None:
-                print("The model is missing a critical attribute: "+attr)
-
-    def spherical_filter_func(self, data_filt, vec):
-        """
-        Filtering function specific to the Spherical subclass. 
-        It filters `slice_i` based on the cosine of the angle between `vec` and `data_filt`.
-        """
-        return data_filt[fc.cos_f(data_filt[pos], vec) > self.pos_window]
-
-    def calculate(self):
-        data_filt = self.data_filter
-        self.pos_window = 1 - self.pos_size / (2 * np.pi * self.radius**2)  # Position window
-        self.dir_window = 1 - self.dir_size / (2 * np.pi)  # Direction window (d(omega) = dS/r^2)
-    
-        return self.calculate_properties(data_filt, self.spiral.shape[0],
-                                          self.spiral.shape,
-                                          self.spherical_filter_func,
-                                          self.spiral)            
- 
-    def spiral_scan(spiral_points):
-        """
-        This function generates a spiral scan based on the golden spiral pattern.
-        
-        Parameters
-        ----------
-        spiral_points : int
-            The number of points for the spiral scan.
-        
-        Returns
-        -------
-        np.ndarray
-            An array of coordinates representing the points of the spiral in spherical coordinates (theta, phi).
-        """
-        assert type(int(spiral_points)) == int
-        
-        # Generate the spiral angles (theta, phi) based on the golden spiral pattern
-        indices = np.arange(0, spiral_points, dtype=np.float64) + 0.5
-        spiral_theta = np.arccos(1 - 2 * indices / spiral_points)
-        spiral_phi = np.pi * (1 + 5**0.5) * indices
-        
-        # Convert the spherical coordinates (theta, phi) to Cartesian coordinates
-        return fc.spher2cart(1, spiral_theta, spiral_phi)
-
-    def plot(self):
-        """
-        Plots a 3D brightness map of the spherical shell.
-
-        Returns
-        -------
-        fig, ax
-            The Matplotlib figure and 3D axes for further customization.
-        """
-
-        fig = plt.figure()
-        ax = fig.add_subplot(111, projection='3d')
-        sc = ax.scatter(
-            self.spiral[:,2], self.spiral[:,1], self.spiral[:,0],
-            c=self.brightness, cmap=plt.cm.magma, vmin=0 #c=self.window_weights
-            )
-        ax.quiver(0, 0, 0, 1, 0, 0, color='r', length=1.0, normalize=True)
-        ax.text(1.5, 0, 0, "Z", color='r')
-        ax.quiver(0, 0, 0, 0, 1, 0, color='g', length=1.0, normalize=True)
-        ax.text(0, 1.5, 0, "Y", color='g')
-        ax.quiver(0, 0, 0, 0, 0, 1, color='b', length=1.0, normalize=True)
-        ax.text(0, 0, 1.5, "X", color='b')
-        ax.quiver(
-            self.spiral[:,2], self.spiral[:,1], self.spiral[:,0], 
-            self.mean_directions_window[:,2],
-            self.mean_directions_window[:,1],
-            self.mean_directions_window[:,0],
-            length=0.0001
-            )
-        fig.colorbar(sc, ax=ax)
-        if self.rotation is not None:
-            print("Attention: This plot is displaying data in new coordinates compared to the input data. \
-                    The input data was transformed by applying the following rotation matrix R in the sense `R * (x,y,z)^T` (column vectors):\n"
-                    +str(self.rotation))
-        return fig, ax
-
-    def save(self, outputFile=None, overwrite=False):
-        """
-        Saves the model's data to a pickle file for future use.
-        
-        Parameters
-        ----------
-        outputFile : str
-            The output file path where the data will be saved. If None is provided, the outputFile that was specified at model creation is used.
-        overwrite : bool
-            Whether or not to overwrite an existing file at `outputFile`.
-
-        Returns
-        -------
-        None.
-        """
-        # Specify the keys of the attributes to save
-        keys = ('inputFile', 'primary_protons', 'pCurrent', 'pos_size', 'dir_size',
-                'input_cap',
-                'radius', 'spiral_points', 'spiral',
-                'particle', 'energy',
-                'pos_window', 'dir_window', 'total_neutrons', 'total_weights',
-                'window_weights', 'total_mean', 'relative_error', 'mean_directions',
-                'mean_directions_window', 'rotation'
-                )
-        
-        # Create a dictionary of data to save
-        dataDict = {k: self.__dict__[k] for k in keys if k in self.__dict__}
-
-        if outputFile is None:
-            outputFile = self.outputFile
-        
-        # Save the data dictionary to a pickle file
-        if not overwrite:
-            with open(outputFile, 'xb') as f:
-                pkl.dump(dataDict, f)        
-        else:
-            with open(outputFile, 'wb') as f:
-                pkl.dump(dataDict, f)        
-  
-    def summary(self):
-        """
-        Returns a summary of the results of the spherical scan.
-        
-        Returns
-        -------
-        dict
-            A dictionary containing spiral points, mean directions, and brightness.
-        """
-        summaryDict = {
-            'spiral': [*self.spiral],
-            'mean_directions': [*self.mean_directions],
-            'brightness': [*self.brightness]
-            }
-        return summaryDict
-        
     
 class LowMemFlat(Flat):
     @staticmethod
